@@ -39,7 +39,7 @@ When the server starts, it checks which operating system it is running on and ta
               │  server.py     │    │  server_mac.py   │
               │  COM Bridge    │    │  AppleScript     │
               │  (29 tools)    │    │  Bridge          │
-              │                │    │  (23 tools)      │
+              │                │    │  (32 tools)      │
               └───────┬────────┘    └────────┬─────────┘
                       |                      |
               OUTLOOK.EXE via         Microsoft Outlook
@@ -114,27 +114,37 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
 | `send_email` | yes | yes | Send an email with To/CC/BCC, plain text or HTML body |
-| `list_emails` | yes | yes | List recent emails from any folder, with optional unread filter |
+| `save_draft` | — | yes | Save a new email in Drafts without sending, for review |
+| `send_draft` | — | yes | Send a message saved as a draft |
+| `list_emails` | yes | yes | List recent emails from any folder; on macOS also filter by date range and sender |
 | `read_email` | yes | yes | Read full email content by entry ID or subject search |
-| `search_emails` | yes | yes | Full-text search across email subjects and bodies |
-| `reply_email` | yes | yes | Reply or reply-all, preserving the conversation thread |
+| `search_emails` | yes | yes | Search subjects (Windows: and bodies); on macOS optionally bodies, date range and sender |
+| `reply_email` | yes | yes | Reply or reply-all, preserving the thread; on macOS `send=false` saves a draft |
+| `forward_email` | — | yes | Forward with attachments; `send=false` saves a draft |
 | `mark_as_read` | yes | yes | Mark a specific email as read |
 | `mark_as_unread` | yes | yes | Mark a specific email as unread |
 | `move_email` | yes | yes | Move an email to Archive, Trash, or any folder |
 | `list_folders` | yes | yes | Browse the folder hierarchy with item counts |
 
+On macOS, folder arguments accept the English keywords (`inbox`, `sent`,
+`drafts`, `trash`, `junk`, `outbox`, `archive`), the Swedish, Norwegian,
+Danish and German names of those folders (e.g. `Inkorg`), custom folder
+names, and `Parent/Child` paths as `list_folders` reports them.
+
 ### Calendar
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
-| `list_events` | yes | yes | List upcoming events within a date range |
+| `list_calendars` | — | yes | List calendars with IDs and event counts |
+| `list_events` | yes | yes | List events within a date range; on macOS recurring meetings are expanded into occurrences |
 | `get_event` | yes | yes | Read full event details by entry ID |
 | `create_event` | yes | yes | Create a personal calendar appointment |
-| `create_meeting` | yes | yes | Create a meeting and send invitations to attendees |
-| `update_event` | yes | yes | Modify an existing event's subject, time, location, etc. |
+| `create_meeting` | yes | yes | Create a meeting and send invitations (macOS: `send=false` saves without sending) |
+| `update_event` | yes | yes | Modify an existing event's subject, time, location, reminder, etc. |
 | `delete_event` | yes | yes | Delete an appointment or cancel a meeting |
-| `respond_to_meeting` | yes | — | Accept, decline, or tentatively accept a meeting invite |
+| `respond_to_meeting` | yes | yes | Accept, decline, or tentatively accept a meeting invite |
 | `search_events` | yes | yes | Search calendar events by keyword within a date range |
+| `get_free_busy` | — | yes | Free/busy slots for one or more people via Exchange |
 
 ### Tasks
 
@@ -151,9 +161,17 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
 | `list_attachments` | yes | yes | List all attachments on an email or calendar event |
-| `save_attachment` | yes | yes | Download an attachment to a local directory |
+| `save_attachment` | yes | yes | Save an attachment to a local directory (safe file name, never overwrites) |
 
-### Categories, Rules, Out of Office (Windows only)
+### Out of Office and Directory
+
+| Tool | Windows | macOS | Description |
+|------|:-------:|:-----:|-------------|
+| `get_out_of_office` | yes | yes | Check the Out of Office auto-reply settings |
+| `set_out_of_office` | — | yes | Turn auto-replies on (optionally scheduled) or off |
+| `resolve_names` | — | yes | Look up people in the Exchange directory (GAL) by name |
+
+### Categories and Rules (Windows only)
 
 These tools rely on COM-specific APIs (MAPI property accessors, the Rules object model, and the Categories collection) that Outlook for Mac does not expose through AppleScript.
 
@@ -163,9 +181,12 @@ These tools rely on COM-specific APIs (MAPI property accessors, the Rules object
 | `set_category` | yes | — | Set or clear categories on any email, event, or task |
 | `list_rules` | yes | — | List all mail rules with enabled/disabled status |
 | `toggle_rule` | yes | — | Enable or disable a mail rule by name |
-| `get_out_of_office` | yes | — | Check whether Out of Office auto-reply is on or off |
 
-**Total: 29 tools on Windows, 23 tools on macOS.**
+**Total: 29 tools on Windows, 32 tools on macOS.**
+
+On macOS all dates and times are returned as local ISO 8601
+(`2026-12-16T07:45:00`), and every `entry_id` must be a plain number:
+anything else is rejected before it reaches AppleScript.
 
 ## Architecture Details
 
@@ -301,7 +322,7 @@ outlook-desktop-mcp/
   src/outlook_desktop_mcp/
     entrypoint.py            # Platform detection → routes to correct server
     server.py                # Windows MCP server (29 tools, COM automation)
-    server_mac.py            # macOS MCP server (23 tools, AppleScript)
+    server_mac.py            # macOS MCP server (32 tools, AppleScript)
     com_bridge.py            # Async-to-COM threading bridge (Windows)
     applescript_bridge.py    # Async osascript execution (macOS)
     tools/
