@@ -106,6 +106,39 @@ FOLDER_MAP = {
     "junk": "junk mail",
     "spam": "junk mail",
     "outbox": "outbox",
+    # Localized display names of the built-in folders. A name lookup such as
+    # mail folder "Inkorg" can match the folder of another account (for
+    # example the local "On My Computer" store) instead of the Exchange one,
+    # so map these to the locale-independent keywords too.
+    # Swedish
+    "inkorg": "inbox",
+    "skickat": "sent items",
+    "skickade objekt": "sent items",
+    "utkast": "drafts",
+    "borttagna objekt": "deleted items",
+    "papperskorg": "deleted items",
+    "skräppost": "junk mail",
+    "utkorg": "outbox",
+    # Norwegian
+    "innboks": "inbox",
+    "sendte elementer": "sent items",
+    "slettede elementer": "deleted items",
+    "søppelpost": "junk mail",
+    "utboks": "outbox",
+    # Danish
+    "indbakke": "inbox",
+    "sendt post": "sent items",
+    "kladder": "drafts",
+    "slettet post": "deleted items",
+    "uønsket mail": "junk mail",
+    "udbakke": "outbox",
+    # German
+    "posteingang": "inbox",
+    "gesendete elemente": "sent items",
+    "entwürfe": "drafts",
+    "gelöschte elemente": "deleted items",
+    "junk-e-mail": "junk mail",
+    "postausgang": "outbox",
 }
 
 
