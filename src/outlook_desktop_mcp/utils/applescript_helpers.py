@@ -1,6 +1,49 @@
 """Helpers for building and parsing AppleScript safely."""
+import html
 import re
 from datetime import datetime
+
+# AppleScript coercion of a date to local ISO 8601 text, e.g.
+# "2026-12-16T07:45:00". Unlike `as string`, it does not depend on the
+# macOS language or region settings.
+ISO = "as «class isot» as string"
+
+_ID_RE = re.compile(r"\d{1,15}")
+
+
+def validate_id(value, what: str = "entry_id") -> int:
+    """Return an Outlook for Mac item ID as an int, or raise ValueError.
+
+    IDs are interpolated into AppleScript source (`message id 123`). Anything
+    but plain digits could close the statement and inject other AppleScript,
+    including `do shell script`, so every ID must be checked here first.
+    """
+    text = str(value).strip()
+    if not _ID_RE.fullmatch(text):
+        raise ValueError(
+            f"Invalid {what} {value!r}: macOS Outlook IDs are plain numbers. "
+            "Use the entry_id returned by a list or search tool."
+        )
+    return int(text)
+
+
+def parse_iso(value: str, what: str = "date") -> datetime:
+    """Parse an ISO 8601 date or date-time given by the caller."""
+    try:
+        dt = datetime.fromisoformat(str(value).strip())
+    except ValueError:
+        raise ValueError(
+            f"Invalid {what} {value!r}: use ISO 8601, e.g. 2026-03-01 or "
+            "2026-03-01 14:30"
+        ) from None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone().replace(tzinfo=None)
+    return dt
+
+
+def text_to_html(text: str) -> str:
+    """Turn plain text into a small HTML fragment with line breaks kept."""
+    return "<div>" + html.escape(text).replace("\r\n", "\n").replace("\n", "<br>") + "</div>"
 
 
 def escape(text: str) -> str:
@@ -142,19 +185,113 @@ FOLDER_MAP = {
 }
 
 
+def _segment_ref(segment: str) -> str:
+    key = segment.lower().strip()
+    if key in FOLDER_MAP:
+        return FOLDER_MAP[key]
+    return f'mail folder "{escape(segment.strip())}"'
+
+
 def resolve_folder_ref(folder_name: str) -> str:
     """Map a user-facing folder name to an AppleScript folder reference.
 
     Returns an AppleScript expression like 'inbox' or 'mail folder "Archive"'.
-    Built-in folders use locale-independent keywords; custom folders use name lookup.
+    Built-in folders use locale-independent keywords; custom folders use name
+    lookup. A "Parent/Child" path, as list_folders reports subfolders, is
+    resolved level by level, e.g. 'mail folder "Child" of inbox'.
     """
-    key = folder_name.lower().strip()
-    if key in FOLDER_MAP:
-        return FOLDER_MAP[key]
-    # Custom folder — search by name
-    return f'mail folder "{escape(folder_name)}"'
+    segments = [s for s in folder_name.split("/") if s.strip()]
+    if len(segments) <= 1:
+        return _segment_ref(folder_name)
+    expr = _segment_ref(segments[0])
+    for segment in segments[1:]:
+        expr = f'mail folder "{escape(segment.strip())}" of {expr}'
+    return expr
 
 
-# Delimiter used for structured AppleScript output
-DELIM = "|||"
-RECORD_DELIM = "==="
+# The archive folder has no AppleScript keyword and its display name follows
+# the mailbox language, so "archive" tries the common names in turn.
+ARCHIVE_ALIASES = {"archive", "archives", "arkiv", "arkivet", "archiv", "arkisto"}
+ARCHIVE_NAMES = ["Archive", "Arkiv", "Archiv", "Arkisto"]
+
+
+def folder_lines(var: str, folder_name: str) -> str:
+    """AppleScript lines that set `var` to the folder named `folder_name`."""
+    if folder_name.lower().strip() in ARCHIVE_ALIASES:
+        names = ", ".join(f'"{n}"' for n in ARCHIVE_NAMES)
+        # Several may exist (an empty "Archive" next to the real "Arkiv"),
+        # so take the one holding the most messages.
+        return (
+            f"set {var} to missing value\n"
+            f"    set archiveBest to -1\n"
+            f"    repeat with archiveName in {{{names}}}\n"
+            f"        try\n"
+            f"            repeat with f in (every mail folder whose name is (archiveName as text))\n"
+            f"                set archiveN to count of messages of f\n"
+            f"                if archiveN > archiveBest then\n"
+            f"                    set archiveBest to archiveN\n"
+            f"                    set {var} to contents of f\n"
+            f"                end if\n"
+            f"            end repeat\n"
+            f"        end try\n"
+            f"    end repeat\n"
+            f'    if {var} is missing value then error "No archive folder found"'
+        )
+    return f"set {var} to {resolve_folder_ref(folder_name)}"
+
+
+def calendar_lines(var: str, calendar: str) -> str:
+    """AppleScript lines that set `var` to a calendar, by ID or by name.
+
+    Several calendars can share a name (one "Calendar" per account), so a
+    name picks the matching calendar that holds the most events.
+    """
+    calendar = str(calendar).strip()
+    if _ID_RE.fullmatch(calendar):
+        return f"set {var} to calendar id {int(calendar)}"
+    safe = escape(calendar)
+    return (
+        f"set {var} to missing value\n"
+        f"    set calBest to -1\n"
+        f'    repeat with c in (every calendar whose name is "{safe}")\n'
+        f"        set calN to count of calendar events of c\n"
+        f"        if calN > calBest then\n"
+        f"            set calBest to calN\n"
+        f"            set {var} to contents of c\n"
+        f"        end if\n"
+        f"    end repeat\n"
+        f'    if {var} is missing value then error "Calendar not found: {safe}"'
+    )
+
+
+def exchange_account_lines(var: str, account: str = "") -> str:
+    """AppleScript lines that set `var` to an Exchange account.
+
+    With no account given, the first Exchange account is used; otherwise the
+    one whose email address or name matches.
+    """
+    if not account.strip():
+        return (
+            f'if (count of exchange accounts) is 0 then error "No Exchange account in Outlook"\n'
+            f"    set {var} to item 1 of exchange accounts"
+        )
+    safe = escape(account.strip())
+    return (
+        f"set {var} to missing value\n"
+        f"    repeat with a in exchange accounts\n"
+        f'        if (email address of a) is "{safe}" or (name of a) is "{safe}" then\n'
+        f"            set {var} to contents of a\n"
+        f"            exit repeat\n"
+        f"        end if\n"
+        f"    end repeat\n"
+        f'    if {var} is missing value then error "Exchange account not found: {safe}"'
+    )
+
+
+# Delimiters for structured AppleScript output. Unicode control pictures
+# (SYMBOL FOR UNIT/RECORD/GROUP SEPARATOR) do not occur in real mail or
+# calendar text, unlike the earlier "|||" and "===" which newsletters and
+# signatures use and which split records in the wrong place.
+DELIM = "␟"
+RECORD_DELIM = "␞"
+SECTION_DELIM = "␝"

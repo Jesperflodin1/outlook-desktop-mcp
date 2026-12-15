@@ -22,6 +22,7 @@ classifiers = [
 dependencies = [
     "pywin32>=310; sys_platform == 'win32'",
     "mcp[cli]>=1.26.0,<2",
+    "python-dateutil>=2.8; sys_platform == 'darwin'",
 ]
 
 [project.urls]

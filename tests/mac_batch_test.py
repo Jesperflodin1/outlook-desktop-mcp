@@ -58,6 +58,8 @@ def check(name, condition, detail=""):
         log(f"  PASS: {name}")
     else:
         log(f"  FAIL: {name} {detail}")
+    # Fail under pytest too; logging alone let failures pass silently.
+    assert condition, f"{name} {detail}"
 
 
 def test_list_emails_uses_batch_script():
@@ -69,9 +71,12 @@ def test_list_emails_uses_batch_script():
 
     script = fake.scripts[0]
     check("single osascript call", len(fake.scripts) == 1)
-    check("batch id fetch", "id of messages 1 thru maxCount" in script, script[:200])
-    check("batch subject fetch", "subject of messages 1 thru maxCount" in script)
-    check("no per-message subject fetch in loop", "set msubject to subject of m\n" not in script)
+    check("batch id fetch", "id of messages startIdx thru endIdx of folderRef" in script, script[:200])
+    check("batch subject fetch", "subject of messages startIdx thru endIdx of folderRef" in script)
+    check("newest end of folder chosen by id", "set startIdx to msgCount - maxCount + 1" in script)
+    # Per-message fetches are only used for small folders, which are sorted
+    # by received time; large folders keep the batched column fetch above.
+    check("per-message loop only for small folders", "if msgCount ≤ 3000 then" in script)
     check("no full-folder materialization", "set allMsgs to messages of folderRef" not in script)
     check("one email parsed", len(result) == 1, str(result))
     if result:
@@ -123,7 +128,11 @@ def test_search_emails_batches_filtered_set():
     script = fake.scripts[0]
     check("whose subject filter", 'whose subject contains "budget"' in script)
     check("batch fetch present", "id of (every message of folderRef whose subject contains" in script)
-    check("no per-message property loop", "set msubject to subject of m\n" not in script)
+    # Outlook re-evaluates a whose clause for every property fetched from a
+    # filtered specifier, so the filter must appear exactly once: IDs first,
+    # then details per message for the first `count` matches only.
+    check("whose clause evaluated once", script.count('whose subject contains "budget"') == 1)
+    check("details fetched by id", "set m to message id mid" in script)
     check("result parsed", len(result) == 1 and result[0]["subject"] == "budget")
 
 

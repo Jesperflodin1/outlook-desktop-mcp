@@ -8,6 +8,7 @@ Just run this on macOS with Outlook open and you have a full email MCP server.
 Entry point: python -m outlook_desktop_mcp (auto-detected on macOS)
 """
 import sys
+import html
 import json
 import logging
 import os
@@ -17,14 +18,23 @@ from mcp.server.fastmcp import FastMCP
 
 from outlook_desktop_mcp.applescript_bridge import AppleScriptBridge
 from outlook_desktop_mcp.utils.applescript_helpers import (
+    ISO,
+    calendar_lines,
     date_component_lines,
     escape,
+    exchange_account_lines,
+    folder_lines,
     format_date,
     parse_date,
+    parse_iso,
     resolve_folder_ref,
+    text_to_html,
+    validate_id,
     DELIM,
     RECORD_DELIM,
+    SECTION_DELIM,
 )
+from outlook_desktop_mcp.utils.recurrence import expand_series
 from datetime import datetime, timedelta
 
 # --- Logging (all to stderr, stdout is reserved for MCP JSON-RPC) ---
@@ -52,13 +62,20 @@ mcp = FastMCP(
         "PREREQUISITE: Microsoft Outlook for Mac must be running.\n\n"
         "NOTE: entry_id values on macOS are numeric IDs (not hex strings like "
         "on Windows). They identify items within their folder context.\n\n"
+        "Dates and times are returned as local ISO 8601 (2026-12-16T07:45:00).\n\n"
+        "Prefer save_draft, or send=false on reply_email and forward_email, "
+        "when the user has not explicitly asked for the message to be sent: "
+        "the user can then review it in Outlook's Drafts folder.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
-        "- Email: send, list, read, search, reply, mark read/unread, move\n"
-        "- Calendar: list events, create appointments/meetings, update, delete, "
-        "search events\n"
+        "- Email: send, save/send drafts, list, read, search, reply, forward, "
+        "mark read/unread, move\n"
+        "- Calendar: list calendars, list events (recurring series expanded), "
+        "create appointments/meetings, update, delete, search events, respond "
+        "to meeting invitations, free/busy lookup\n"
         "- Tasks: create, list, complete, delete to-do items\n"
         "- Attachments: list and save attachments\n"
-        "- Folders: list folder hierarchy"
+        "- Folders: list folder hierarchy\n"
+        "- Account: out-of-office auto-reply, resolve names in the directory"
     ),
 )
 
@@ -77,6 +94,83 @@ def _clean(value: str) -> str:
     """Replace AppleScript's 'missing value' with empty string."""
     v = value.strip()
     return "" if v == "missing value" else v
+
+
+def _html_to_text(value: str) -> str:
+    """Plain text of an HTML fragment (Exchange stores auto-replies as HTML)."""
+    if "<" not in value:
+        return value
+    value = re.sub(r"(?is)<(script|style|head)\b.*?</\1>", "", value)
+    value = re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", value)
+    value = re.sub(r"<[^>]+>", "", value)
+    value = html.unescape(value)
+    return re.sub(r"\n{3,}", "\n\n", value).strip()
+
+
+def _count(value: int, default: int = 10, maximum: int = 500) -> int:
+    """Clamp a caller-supplied result count to a sane positive range."""
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(value, maximum))
+
+
+def _error(message: str) -> str:
+    return json.dumps({"error": message})
+
+
+def _recipient_lines(target: str, addresses: str, kind: str) -> str:
+    """AppleScript lines adding semicolon-separated recipients to `target`."""
+    lines = ""
+    for addr in addresses.split(";"):
+        addr = addr.strip()
+        if addr:
+            lines += (
+                f"    make new {kind} at {target} with properties "
+                f'{{email address:{{address:"{escape(addr)}"}}}}\n'
+            )
+    return lines
+
+
+def _prepend_body_lines(var: str, body: str) -> str:
+    """AppleScript lines that put `body` above the quoted text of a reply or
+    forward held in `var`.
+
+    The generated content of a reply is a whole HTML document, so the text
+    goes right after the <body> tag; prepending it to the content would put
+    it before <!DOCTYPE> and break the message. Plain-text messages get the
+    text followed by a blank line.
+
+    The text is edited between two `tell application` blocks: inside one,
+    Outlook's own `offset` property shadows the Standard Additions command.
+    """
+    if not body:
+        return ""
+    html_part = escape(text_to_html(body) + "<br>")
+    text_part = escape(body)
+    return f'''    set oldContent to content of {var}
+    set isHtml to has html of {var}
+end tell
+if isHtml then
+    set bodyPos to offset of "<body" in oldContent
+    if bodyPos > 0 then
+        set restText to text bodyPos thru -1 of oldContent
+        set insertAt to bodyPos + (offset of ">" in restText) - 1
+        if insertAt < (length of oldContent) then
+            set newContent to (text 1 thru insertAt of oldContent) & "{html_part}" & (text (insertAt + 1) thru -1 of oldContent)
+        else
+            set newContent to oldContent & "{html_part}"
+        end if
+    else
+        set newContent to "{html_part}" & oldContent
+    end if
+else
+    set newContent to "{text_part}" & return & return & oldContent
+end if
+tell application "Microsoft Outlook"
+    set content of {var} to newContent
+'''
 
 
 async def _run_with_fallback(fast_script: str, legacy_script: str) -> str:
@@ -236,8 +330,24 @@ async def _ui_list_messages(bridge_obj, count: int = 10) -> list[dict]:
 
 
 # =====================================================================
-# TOOL 1: send_email
+# TOOL 1: send_email / save_draft / send_draft
 # =====================================================================
+
+def _new_message_script(to: str, subject: str, body: str, cc: str, bcc: str,
+                        html_body: str, send: bool) -> str:
+    # Outlook for Mac has no "html content" property: `content` takes HTML
+    # and renders it as such.
+    content_prop = (f'content:"{escape(html_body)}"' if html_body
+                    else f'content:"{escape(body)}"')
+    recipients = (_recipient_lines("newMsg", to, "to recipient")
+                  + _recipient_lines("newMsg", cc, "cc recipient")
+                  + _recipient_lines("newMsg", bcc, "bcc recipient"))
+    finish = "    send newMsg\n    return \"sent\"" if send else "    return (id of newMsg as text)"
+    return f'''tell application "Microsoft Outlook"
+    set newMsg to make new outgoing message with properties {{subject:"{escape(subject)}", {content_prop}}}
+{recipients}{finish}
+end tell'''
+
 
 @mcp.tool()
 async def send_email(
@@ -252,6 +362,7 @@ async def send_email(
 
     Creates and sends an email immediately through the default Outlook profile.
     The email will appear in the user's Sent Items folder after sending.
+    Use save_draft instead when the user should review the message first.
 
     Args:
         to: One or more recipient email addresses, separated by semicolons.
@@ -267,80 +378,207 @@ async def send_email(
     Returns:
         A confirmation message with subject and recipients, or an error.
     """
-    # Build recipient lines
-    def _recipient_lines(addresses: str, kind: str) -> str:
-        lines = ""
-        for addr in addresses.split(";"):
-            addr = addr.strip()
-            if addr:
-                lines += f'make new {kind} at newMsg with properties {{email address:{{address:"{escape(addr)}"}}}}\n'
-        return lines
-
-    to_lines = _recipient_lines(to, "to recipient")
-    cc_lines = _recipient_lines(cc, "cc recipient") if cc else ""
-    bcc_lines = _recipient_lines(bcc, "bcc recipient") if bcc else ""
-
-    content_prop = f'html content:"{escape(html_body)}"' if html_body else f'content:"{escape(body)}"'
-
-    script = f'''tell application "Microsoft Outlook"
-    set newMsg to make new outgoing message with properties {{subject:"{escape(subject)}", {content_prop}}}
-    {to_lines}{cc_lines}{bcc_lines}
-    send newMsg
-end tell'''
-
+    if not to.strip():
+        return _error("At least one recipient is required")
     try:
-        await bridge.run(script)
+        await bridge.run(_new_message_script(to, subject, body, cc, bcc, html_body, send=True))
         return f"Email sent: '{subject}' to {to}"
     except Exception as e:
         return f"Error sending email: {e}"
+
+
+@mcp.tool()
+async def save_draft(
+    to: str,
+    subject: str,
+    body: str,
+    cc: str = "",
+    bcc: str = "",
+    html_body: str = "",
+) -> str:
+    """Save a new email in Outlook's Drafts folder without sending it.
+
+    The user can review, edit and send it from Outlook, or you can send it
+    later with send_draft. Prefer this over send_email unless the user has
+    explicitly asked for the email to be sent.
+
+    Args:
+        to: Recipient email addresses, separated by semicolons. May be empty.
+        subject: The email subject line.
+        body: The plain-text body.
+        cc: Optional. CC recipients, separated by semicolons.
+        bcc: Optional. BCC recipients, separated by semicolons.
+        html_body: Optional. HTML body; preferred over body when given.
+
+    Returns:
+        JSON with status "draft_saved" and the draft's entry_id.
+    """
+    try:
+        raw = await bridge.run(_new_message_script(to, subject, body, cc, bcc, html_body, send=False))
+        return json.dumps({"status": "draft_saved", "entry_id": raw.strip(),
+                           "subject": subject, "to": to}, indent=2)
+    except Exception as e:
+        return f"Error saving draft: {e}"
+
+
+@mcp.tool()
+async def send_draft(entry_id: str) -> str:
+    """Send a message that is saved as a draft.
+
+    Works for drafts made by save_draft, or by reply_email / forward_email
+    with send=false, and for drafts the user wrote in Outlook.
+
+    Args:
+        entry_id: The numeric ID of the draft (from save_draft, or from
+            list_emails with folder="drafts").
+
+    Returns:
+        Confirmation with the subject, or an error.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {eid}
+    set msubject to subject of m
+    send m
+    return msubject
+end tell'''
+    try:
+        subject = await bridge.run(script)
+        return f"Draft sent: '{subject}'"
+    except Exception as e:
+        return f"Error sending draft: {e}"
 
 
 # =====================================================================
 # TOOL 2: list_emails
 # =====================================================================
 
-@mcp.tool()
-async def list_emails(
-    folder: str = "inbox",
-    count: int = 10,
-    unread_only: bool = False,
-) -> str:
-    """List recent emails from a specified Outlook folder.
+# Per-message detail lines: `mid` holds a message ID, appends one record.
+_MESSAGE_DETAIL = f'''        set m to message id mid
+        set msubject to ""
+        try
+            set msubject to subject of m
+        end try
+        set msender to ""
+        set msenderName to ""
+        try
+            set msenderRec to sender of m
+            set msender to address of msenderRec
+            set msenderName to name of msenderRec
+        end try
+        set mtime to ""
+        try
+            set mtime to (time received of m) {ISO}
+        end try
+        set misread to false
+        try
+            set misread to is read of m
+        end try
+        set mattcount to 0
+        try
+            set mattcount to count of attachments of m
+        end try
+        set output to output & (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{RECORD_DELIM}"'''
 
-    Returns a JSON array of email summaries sorted by received time (newest
-    first). Each summary includes entry_id, subject, sender, sender_name,
-    received_time, unread status, and attachment info.
+# Folders up to this size are sorted by received time exactly; larger ones
+# take the newest end by ID (Inbox and archive keep arrival order).
+SMALL_FOLDER = 3000
 
-    Use the entry_id from results to read full content with read_email,
-    or to perform actions like mark_as_read, move_email, or reply_email.
 
-    Args:
-        folder: The folder to list. Case-insensitive names: "inbox" (default),
-            "sent"/"sentmail", "drafts", "deleted"/"trash", "junk"/"spam",
-            "outbox", or any custom folder name visible in list_folders output.
-        count: Maximum number of emails to return. Default 10, max recommended 50.
-        unread_only: If true, only return unread emails. Default false.
+def _message_scripts(folder: str, count: int, conditions: list[str],
+                     prelude: str = "", scan: int | None = None) -> tuple[str, str]:
+    """Build the fast and the per-item AppleScript for a message query.
 
-    Returns:
-        JSON array of email summary objects.
+    conditions are AppleScript `whose` clauses joined with "and". scan, if
+    given, is how many messages to fetch for filtering in Python (used for
+    the sender filter, which Outlook cannot express in a whose clause).
     """
-    folder_ref = resolve_folder_ref(folder)
-    unread_filter = ' whose is read is false' if unread_only else ''
+    fetch = scan or count
+    whose = " and ".join(conditions)
+    folder_set = folder_lines("folderRef", folder)
 
-    # Batched property fetches: one Apple Event per property (whole column)
-    # instead of one per property per message. For unread_only the whose
-    # filter runs inside Outlook and the result is truncated locally.
-    if unread_only:
-        msg_spec = "(every message of folderRef whose is read is false)"
+    if whose:
+        msg_spec = f"(every message of folderRef whose {whose})"
+        legacy_set = f"set allMsgs to messages of folderRef whose {whose}"
+        # Evaluate the whose clause ONCE: Outlook re-runs it for every
+        # property fetched from a filtered specifier, which made body
+        # searches take minutes. Fetch the matching IDs, then the details
+        # of the first maxCount messages one by one.
+        fast = f'''{prelude}tell application "Microsoft Outlook"
+    {folder_set}
+    set idList to id of {msg_spec}
+    set idCount to count of idList
+    set maxCount to {fetch}
+    -- Up to 200 matches: fetch them all, Python sorts by received time.
+    if idCount ≤ 200 then set maxCount to idCount
+    if idCount < maxCount then set maxCount to idCount
+    -- Folders differ in order (Inbox newest first, Drafts oldest first);
+    -- start from the end holding the higher IDs, the later arrivals.
+    set newestLast to false
+    if idCount > 1 then
+        if (item idCount of idList) > (item 1 of idList) then set newestLast to true
+    end if
+    set output to ""
+    repeat with i from 1 to maxCount
+        if newestLast then
+            set mid to item (idCount - i + 1) of idList
+        else
+            set mid to item i of idList
+        end if
+{_MESSAGE_DETAIL}
+    end repeat
+    return output
+end tell'''
     else:
-        msg_spec = "messages 1 thru maxCount of folderRef"
-
-    fast_script = f'''tell application "Microsoft Outlook"
-    set folderRef to {folder_ref}
-    set msgCount to count of (messages of folderRef{unread_filter})
-    set maxCount to {count}
+        msg_spec = "messages startIdx thru endIdx of folderRef"
+        legacy_set = "set allMsgs to messages of folderRef"
+        fast = f'''{prelude}tell application "Microsoft Outlook"
+    {folder_set}
+    set msgCount to count of messages of folderRef
+    set maxCount to {fetch}
     if msgCount < maxCount then set maxCount to msgCount
     if maxCount is 0 then return ""
+    set output to ""
+    if msgCount ≤ {SMALL_FOLDER} then
+        -- Small folder: pick the newest by received time. Folder order is
+        -- not chronological everywhere (Drafts is not, by date or by ID).
+        set allIds to id of messages of folderRef
+        set allTimes to time received of messages of folderRef
+        set usedIdx to {{}}
+        repeat maxCount times
+            set bestK to 0
+            set bestT to missing value
+            repeat with k from 1 to msgCount
+                set t to item k of allTimes
+                if t is not missing value then
+                    if bestK is 0 or t > bestT then
+                        if usedIdx does not contain k then
+                            set bestK to k
+                            set bestT to t
+                        end if
+                    end if
+                end if
+            end repeat
+            if bestK is 0 then exit repeat
+            set end of usedIdx to bestK
+            set mid to item bestK of allIds
+{_MESSAGE_DETAIL}
+        end repeat
+        return output
+    end if
+    -- Large folder: take the newest end, judged by ID, and batch-fetch
+    -- whole property columns in single Apple Events.
+    set startIdx to 1
+    set endIdx to maxCount
+    try
+        if (id of message msgCount of folderRef) > (id of message 1 of folderRef) then
+            set startIdx to msgCount - maxCount + 1
+            set endIdx to msgCount
+        end if
+    end try
     set idList to id of {msg_spec}
     set subjectList to subject of {msg_spec}
     set timeList to time received of {msg_spec}
@@ -353,23 +591,21 @@ async def list_emails(
     try
         set attLists to attachments of {msg_spec}
     end try
-    set output to ""
     repeat with i from 1 to maxCount
         set msubject to ""
         try
             set msubject to item i of subjectList
         end try
         set msender to ""
-        try
-            set msender to address of (item i of senderList)
-        end try
         set msenderName to ""
         try
-            set msenderName to name of (item i of senderList)
+            set msenderRec to item i of senderList
+            set msender to address of msenderRec
+            set msenderName to name of msenderRec
         end try
         set mtime to ""
         try
-            set mtime to (item i of timeList) as string
+            set mtime to (item i of timeList) {ISO}
         end try
         set misread to false
         try
@@ -384,11 +620,11 @@ async def list_emails(
     return output
 end tell'''
 
-    legacy_script = f'''tell application "Microsoft Outlook"
-    set folderRef to {folder_ref}
-    set allMsgs to messages of folderRef{unread_filter}
+    legacy = f'''{prelude}tell application "Microsoft Outlook"
+    {folder_set}
+    {legacy_set}
     set msgCount to count of allMsgs
-    set maxCount to {count}
+    set maxCount to {fetch}
     if msgCount < maxCount then set maxCount to msgCount
     set output to ""
     repeat with i from 1 to maxCount
@@ -396,16 +632,16 @@ end tell'''
         set mid to id of m
         set msubject to subject of m
         set msender to ""
-        try
-            set msenderRec to sender of m
-            set msender to address of msenderRec
-        end try
         set msenderName to ""
         try
             set msenderRec to sender of m
+            set msender to address of msenderRec
             set msenderName to name of msenderRec
         end try
-        set mtime to time received of m as string
+        set mtime to ""
+        try
+            set mtime to (time received of m) {ISO}
+        end try
         set misread to is read of m
         set mattcount to 0
         try
@@ -415,37 +651,124 @@ end tell'''
     end repeat
     return output
 end tell'''
+    return fast, legacy
+
+
+
+def _parse_message_records(raw: str) -> list[dict]:
+    results = []
+    for record in (raw or "").split(RECORD_DELIM):
+        if not record.strip():
+            continue
+        parts = record.split(DELIM)
+        if len(parts) < 7:
+            continue
+        att_count = int(parts[6].strip()) if parts[6].strip().isdigit() else 0
+        results.append({
+            "entry_id": parts[0].strip(),
+            # Drafts saved from Outlook on the web keep HTML entities in the
+            # subject ("F&#246;ljer upp").
+            "subject": html.unescape(_clean(parts[1])) or "(no subject)",
+            "sender": _clean(parts[2]),
+            "sender_name": html.unescape(_clean(parts[3])),
+            "received_time": _clean(parts[4]),
+            "unread": parts[5].strip().lower() != "true",  # is_read -> unread
+            "has_attachments": att_count > 0,
+            "attachment_count": att_count,
+        })
+    # Newest first: by received time, then by ID (IDs grow with arrival).
+    results.sort(key=lambda r: (r["received_time"],
+                                int(r["entry_id"]) if r["entry_id"].isdigit() else 0),
+                 reverse=True)
+    return results
+
+
+def _date_conditions(start_date: str, end_date: str, prop: str) -> tuple[list[str], str]:
+    """whose clauses and the date-building prelude for a received-time range."""
+    conditions, prelude = [], ""
+    if start_date:
+        prelude += date_component_lines("rangeStart", parse_iso(start_date, "start_date")) + "\n"
+        conditions.append(f"{prop} ≥ rangeStart")
+    if end_date:
+        end = parse_iso(end_date, "end_date")
+        if len(end_date.strip()) <= 10:  # a bare date includes that whole day
+            end = end.replace(hour=23, minute=59, second=59)
+        prelude += date_component_lines("rangeEnd", end) + "\n"
+        conditions.append(f"{prop} ≤ rangeEnd")
+    return conditions, prelude
+
+
+def _filter_sender(results: list[dict], sender: str) -> list[dict]:
+    needle = sender.strip().lower()
+    return [r for r in results
+            if needle in r["sender"].lower() or needle in r["sender_name"].lower()]
+
+
+async def _query_messages(folder: str, count: int, conditions: list[str],
+                          prelude: str, sender: str) -> list[dict]:
+    count = _count(count)
+    scan = max(count * 20, 200) if sender.strip() else None
+    fast, legacy = _message_scripts(folder, count, conditions, prelude, scan)
+    results = _parse_message_records(await _run_with_fallback(fast, legacy))
+    if sender.strip():
+        results = _filter_sender(results, sender)
+    return results[:count]
+
+
+@mcp.tool()
+async def list_emails(
+    folder: str = "inbox",
+    count: int = 10,
+    unread_only: bool = False,
+    start_date: str = "",
+    end_date: str = "",
+    sender: str = "",
+) -> str:
+    """List recent emails from a specified Outlook folder.
+
+    Returns a JSON array of email summaries, newest first. Each summary
+    includes entry_id, subject, sender, sender_name, received_time (local
+    ISO 8601), unread status, and attachment info.
+
+    Use the entry_id from results to read full content with read_email,
+    or to perform actions like mark_as_read, move_email, or reply_email.
+
+    Args:
+        folder: The folder to list. Case-insensitive names: "inbox" (default),
+            "sent"/"sentmail", "drafts", "deleted"/"trash", "junk"/"spam",
+            "outbox", "archive", their Swedish, Norwegian, Danish or German
+            names (e.g. "Inkorg"), any custom folder name, or a
+            "Parent/Child" path as shown by list_folders.
+        count: Maximum number of emails to return. Default 10, max 500.
+        unread_only: If true, only return unread emails. Default false.
+        start_date: Optional. Only emails received on or after this date
+            (ISO 8601, e.g. "2026-12-01" or "2026-12-01 08:00").
+        end_date: Optional. Only emails received on or before this date. A
+            bare date includes the whole day.
+        sender: Optional. Only emails whose sender address or name contains
+            this text (case-insensitive). Scans the newest 20 x count
+            messages (at least 200).
+
+    Returns:
+        JSON array of email summary objects.
+    """
+    try:
+        conditions, prelude = _date_conditions(start_date, end_date, "time received")
+    except ValueError as e:
+        return _error(str(e))
+    if unread_only:
+        conditions.insert(0, "is read is false")
 
     try:
-        raw = await _run_with_fallback(fast_script, legacy_script)
-
-        results = []
-        if raw:
-            for record in raw.split(RECORD_DELIM):
-                record = record.strip()
-                if not record:
-                    continue
-                parts = record.split(DELIM)
-                if len(parts) < 7:
-                    continue
-                att_count = int(parts[6]) if parts[6].strip().isdigit() else 0
-                results.append({
-                    "entry_id": parts[0].strip(),
-                    "subject": parts[1].strip() or "(no subject)",
-                    "sender": parts[2].strip(),
-                    "sender_name": parts[3].strip(),
-                    "received_time": _clean(parts[4]),
-                    "unread": parts[5].strip().lower() != "true",  # is_read -> unread
-                    "has_attachments": att_count > 0,
-                    "attachment_count": att_count,
-                })
+        results = await _query_messages(folder, count, conditions, prelude, sender)
 
         # Fallback: New Outlook for Mac keeps Exchange messages outside the
-        # AppleScript-visible mailbox. If the standard query returned nothing
-        # for the inbox, try reading the visible message list via UI scripting.
-        if not results and folder.lower().strip() == "inbox":
+        # AppleScript-visible mailbox. If an unfiltered inbox query returned
+        # nothing, try reading the visible message list via UI scripting.
+        if (not results and folder.lower().strip() == "inbox"
+                and not conditions and not sender.strip()):
             try:
-                results = await _ui_list_messages(bridge, count)
+                results = await _ui_list_messages(bridge, _count(count))
             except Exception:
                 pass  # UI scraping failed — return empty list
 
@@ -468,85 +791,48 @@ async def read_email(
 
     Retrieves complete email details including body text, recipients, CC,
     and metadata. Provide EITHER entry_id (preferred, exact match) OR
-    subject_search (finds most recent match by subject substring).
+    subject_search (finds the first email whose subject contains the text).
 
     Args:
-        entry_id: The numeric ID of the email. Most reliable way to identify
-            a specific email. Get this from list_emails or search_emails results.
-        subject_search: Alternative to entry_id. A case-insensitive substring
-            to search for in email subjects. Returns the most recent match.
-        folder: Folder to search when using subject_search. Ignored when
-            entry_id is provided. Default "inbox".
+        entry_id: The numeric ID of the email (from list_emails or
+            search_emails).
+        subject_search: Alternative to entry_id. Text to match in the subject.
+        folder: Folder to search when using subject_search. Default "inbox".
 
     Returns:
         JSON object with full email details (entry_id, subject, sender,
-        sender_name, received_time, unread, to, cc, body, attachment info).
+        sender_name, received_time, unread, to, cc, body, attachment info,
+        partially_downloaded).
     """
     if entry_id:
-        folder_ref = resolve_folder_ref(folder)
-        script = f'''tell application "Microsoft Outlook"
-    set m to message id {entry_id}
-    set mid to id of m
-    set msubject to subject of m
-    set msender to ""
-    try
-        set msenderRec to sender of m
-        set msender to address of msenderRec
-    end try
-    set msenderName to ""
-    try
-        set msenderRec to sender of m
-        set msenderName to name of msenderRec
-    end try
-    set mtime to time received of m as string
-    set misread to is read of m
-    set mattcount to 0
-    try
-        set mattcount to count of attachments of m
-    end try
-    set mto to ""
-    try
-        set recips to to recipients of m
-        repeat with r in recips
-            set eaRec to email address of r
-            set mto to mto & address of eaRec & "; "
-        end repeat
-    end try
-    set mcc to ""
-    try
-        set recips to cc recipients of m
-        repeat with r in recips
-            set eaRec to email address of r
-            set mcc to mcc & address of eaRec & "; "
-        end repeat
-    end try
-    set mbody to ""
-    try
-        set mbody to plain text content of m
-    end try
-    return (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{DELIM}" & mto & "{DELIM}" & mcc & "{DELIM}" & mbody
-end tell'''
+        try:
+            eid = validate_id(entry_id)
+        except ValueError as e:
+            return _error(str(e))
+        find = f"set m to message id {eid}"
     elif subject_search:
-        folder_ref = resolve_folder_ref(folder)
-        safe_query = escape(subject_search)
-        script = f'''tell application "Microsoft Outlook"
-    set folderRef to {folder_ref}
-    set matchMsgs to messages of folderRef whose subject contains "{safe_query}"
+        find = f'''{folder_lines("folderRef", folder)}
+    set matchMsgs to messages of folderRef whose subject contains "{escape(subject_search)}"
     if (count of matchMsgs) = 0 then return "NOT_FOUND"
-    set m to item 1 of matchMsgs
+    set m to item 1 of matchMsgs'''
+    else:
+        return _error("Provide either entry_id or subject_search")
+
+    script = f'''tell application "Microsoft Outlook"
+    {find}
     set mid to id of m
     set msubject to subject of m
     set msender to ""
-    try
-        set msenderRec to sender of m
-        set msender to address of msenderRec
-    end try
     set msenderName to ""
     try
         set msenderRec to sender of m
+        set msender to address of msenderRec
         set msenderName to name of msenderRec
     end try
-    set mtime to time received of m as string
+    set mtime to ""
+    try
+        set mtime to (time received of m) {ISO}
+    end try
     set misread to is read of m
     set mattcount to 0
     try
@@ -554,51 +840,58 @@ end tell'''
     end try
     set mto to ""
     try
-        set recips to to recipients of m
-        repeat with r in recips
+        repeat with r in (to recipients of m)
             set eaRec to email address of r
             set mto to mto & address of eaRec & "; "
         end repeat
     end try
     set mcc to ""
     try
-        set recips to cc recipients of m
-        repeat with r in recips
+        repeat with r in (cc recipients of m)
             set eaRec to email address of r
             set mcc to mcc & address of eaRec & "; "
         end repeat
+    end try
+    set mpartial to false
+    try
+        set mpartial to is partially downloaded of m
     end try
     set mbody to ""
     try
         set mbody to plain text content of m
     end try
-    return (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{DELIM}" & mto & "{DELIM}" & mcc & "{DELIM}" & mbody
+    return (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{DELIM}" & mto & "{DELIM}" & mcc & "{DELIM}" & (mpartial as text) & "{DELIM}" & mbody
 end tell'''
-    else:
-        return json.dumps({"error": "Provide either entry_id or subject_search"})
 
     try:
         raw = await bridge.run(script)
         if raw == "NOT_FOUND":
-            return json.dumps({"error": f"No email found matching '{subject_search}'"})
+            return _error(f"No email found matching '{subject_search}'")
 
-        parts = raw.split(DELIM, 9)  # max 10 parts
-        if len(parts) < 10:
-            return json.dumps({"error": "Failed to parse email data"})
+        parts = raw.split(DELIM, 10)
+        if len(parts) < 11:
+            return _error("Failed to parse email data")
 
         att_count = int(parts[6].strip()) if parts[6].strip().isdigit() else 0
+        partial = parts[9].strip().lower() == "true"
+        body = _clean(parts[10])
+        if partial and not body.strip():
+            body = ("[Only the headers of this message have been downloaded "
+                    "so far. Open it in Outlook, or wait for Outlook to finish "
+                    "syncing, and read it again.]")
         result = {
             "entry_id": parts[0].strip(),
             "subject": parts[1].strip() or "(no subject)",
-            "sender": parts[2].strip(),
-            "sender_name": parts[3].strip(),
+            "sender": _clean(parts[2]),
+            "sender_name": _clean(parts[3]),
             "received_time": _clean(parts[4]),
             "unread": parts[5].strip().lower() != "true",
             "has_attachments": att_count > 0,
             "attachment_count": att_count,
             "to": parts[7].strip(),
             "cc": parts[8].strip(),
-            "body": _truncate(_clean(parts[9])),
+            "partially_downloaded": partial,
+            "body": _truncate(body),
         }
         return json.dumps(result, indent=2, default=str)
     except Exception as e:
@@ -606,8 +899,27 @@ end tell'''
 
 
 # =====================================================================
-# TOOL 4: mark_as_read
+# TOOL 4: mark_as_read / TOOL 5: mark_as_unread
 # =====================================================================
+
+async def _set_read(entry_id: str, read: bool) -> str:
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    flag = "true" if read else "false"
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {eid}
+    set is read of m to {flag}
+    return subject of m
+end tell'''
+    label = "read" if read else "unread"
+    try:
+        subject = await bridge.run(script)
+        return f"Marked as {label}: '{subject}'"
+    except Exception as e:
+        return f"Error marking email as {label}: {e}"
+
 
 @mcp.tool()
 async def mark_as_read(entry_id: str) -> str:
@@ -623,22 +935,8 @@ async def mark_as_read(entry_id: str) -> str:
     Returns:
         Confirmation message with the email subject, or an error.
     """
-    script = f'''tell application "Microsoft Outlook"
-    set m to message id {entry_id}
-    set is read of m to true
-    return subject of m
-end tell'''
+    return await _set_read(entry_id, True)
 
-    try:
-        subject = await bridge.run(script)
-        return f"Marked as read: '{subject}'"
-    except Exception as e:
-        return f"Error marking email as read: {e}"
-
-
-# =====================================================================
-# TOOL 5: mark_as_unread
-# =====================================================================
 
 @mcp.tool()
 async def mark_as_unread(entry_id: str) -> str:
@@ -654,17 +952,7 @@ async def mark_as_unread(entry_id: str) -> str:
     Returns:
         Confirmation message with the email subject, or an error.
     """
-    script = f'''tell application "Microsoft Outlook"
-    set m to message id {entry_id}
-    set is read of m to false
-    return subject of m
-end tell'''
-
-    try:
-        subject = await bridge.run(script)
-        return f"Marked as unread: '{subject}'"
-    except Exception as e:
-        return f"Error marking email as unread: {e}"
+    return await _set_read(entry_id, False)
 
 
 # =====================================================================
@@ -684,18 +972,23 @@ async def move_email(
 
     Args:
         entry_id: The numeric ID of the email to move.
-        target_folder: Destination folder name. Default is "archive". Supports
-            same names as list_emails: "inbox", "sent", "deleted"/"trash",
-            "drafts", "junk"/"spam", or any custom folder name.
+        target_folder: Destination folder. Default "archive", which finds the
+            archive folder under its English, Swedish, German or Finnish
+            name. Supports the same names and "Parent/Child" paths as
+            list_emails.
 
     Returns:
         Confirmation with email subject and destination, or an error.
     """
-    dest_ref = resolve_folder_ref(target_folder)
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
     script = f'''tell application "Microsoft Outlook"
-    set m to message id {entry_id}
+    {folder_lines("destRef", target_folder)}
+    set m to message id {eid}
     set msubject to subject of m
-    move m to {dest_ref}
+    move m to destRef
     return msubject
 end tell'''
 
@@ -707,46 +1000,126 @@ end tell'''
 
 
 # =====================================================================
-# TOOL 7: reply_email
+# TOOL 7: reply_email / forward_email
 # =====================================================================
+
+def _finish_lines(var: str, send: bool) -> str:
+    """Send the message in `var`, or keep it in the Drafts folder.
+
+    Sets `resultId` to the message's ID (the draft's, when not sent).
+    """
+    if send:
+        return f"    set resultId to id of {var}\n    send {var}\n"
+    # Replies and forwards are created in a temporary folder; move them to
+    # Drafts so they stay for the user to review. A moved message gets a new
+    # ID and `move` returns nothing, so look the draft up again afterwards:
+    # the newest draft with this subject.
+    return f'''    set resultId to id of {var}
+    set draftSubject to subject of {var}
+    try
+        move {var} to drafts
+        set draftIds to id of (every message of drafts whose subject is draftSubject)
+        set resultId to 0
+        repeat with x in draftIds
+            if (contents of x) > resultId then set resultId to contents of x
+        end repeat
+    end try
+'''
+
 
 @mcp.tool()
 async def reply_email(
     entry_id: str,
     body: str,
     reply_all: bool = False,
+    send: bool = True,
 ) -> str:
     """Reply to an email in Outlook.
 
-    Creates and sends a reply, preserving the original message thread.
-    Use reply_all=True to reply to all recipients (sender + CC list).
+    Creates a reply that keeps the original message thread, and sends it
+    (send=true, default) or saves it in the Drafts folder (send=false) for
+    the user to review. Prefer send=false unless the user has explicitly
+    asked for the reply to be sent.
 
     Args:
         entry_id: The numeric ID of the email to reply to.
-        body: The reply message text. Prepended above the original message
-            in the email thread.
-        reply_all: If true, reply to all recipients (sender + all CC/To).
+        body: The reply text. Placed above the quoted original message.
+        reply_all: If true, reply to all recipients (sender + all To/CC).
             If false (default), reply only to the sender.
+        send: If true (default), send immediately. If false, save as draft.
 
     Returns:
-        Confirmation indicating the reply was sent, or an error.
+        Confirmation (and the draft's entry_id when send=false), or an error.
     """
-    reply_cmd = "reply all to" if reply_all else "reply to"
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    all_flag = "true" if reply_all else "false"
     script = f'''tell application "Microsoft Outlook"
-    set m to message id {entry_id}
+    set m to message id {eid}
     set msubject to subject of m
-    set replyMsg to {reply_cmd} m
-    set content of replyMsg to "{escape(body)}" & return & return & content of replyMsg
-    send replyMsg
-    return msubject
+    set replyMsg to reply to m opening window false reply to all {all_flag}
+{_prepend_body_lines("replyMsg", body)}{_finish_lines("replyMsg", send)}    return msubject & "{DELIM}" & (resultId as text)
 end tell'''
 
     try:
-        subject = await bridge.run(script)
-        return f"Reply sent to '{subject}' (reply_all={reply_all})"
+        raw = await bridge.run(script)
+        subject, _, draft_id = raw.partition(DELIM)
+        if send:
+            return f"Reply sent to '{subject}' (reply_all={reply_all})"
+        return json.dumps({"status": "draft_saved", "entry_id": draft_id.strip(),
+                           "in_reply_to": subject, "reply_all": reply_all}, indent=2)
     except Exception as e:
         return f"Error replying to email: {e}"
 
+
+@mcp.tool()
+async def forward_email(
+    entry_id: str,
+    to: str,
+    body: str = "",
+    cc: str = "",
+    send: bool = True,
+) -> str:
+    """Forward an email, with its attachments, to other recipients.
+
+    Sends the forward (send=true, default) or saves it in the Drafts folder
+    (send=false). Prefer send=false unless the user has explicitly asked for
+    it to be sent.
+
+    Args:
+        entry_id: The numeric ID of the email to forward.
+        to: Recipient email addresses, separated by semicolons.
+        body: Optional. Text placed above the forwarded message.
+        cc: Optional. CC recipients, separated by semicolons.
+        send: If true (default), send immediately. If false, save as draft.
+
+    Returns:
+        Confirmation (and the draft's entry_id when send=false), or an error.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    if not to.strip():
+        return _error("At least one recipient is required")
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {eid}
+    set msubject to subject of m
+    set fwdMsg to forward m opening window false
+{_recipient_lines("fwdMsg", to, "to recipient")}{_recipient_lines("fwdMsg", cc, "cc recipient")}{_prepend_body_lines("fwdMsg", body)}{_finish_lines("fwdMsg", send)}    return msubject & "{DELIM}" & (resultId as text)
+end tell'''
+
+    try:
+        raw = await bridge.run(script)
+        subject, _, draft_id = raw.partition(DELIM)
+        if send:
+            return f"Forwarded '{subject}' to {to}"
+        return json.dumps({"status": "draft_saved", "entry_id": draft_id.strip(),
+                           "forwarded": subject, "to": to}, indent=2)
+    except Exception as e:
+        return f"Error forwarding email: {e}"
 
 def _folder_listing_pass(level: int, max_depth: int) -> str:
     """Generate the AppleScript block that lists folders at one nesting
@@ -902,132 +1275,48 @@ async def search_emails(
     query: str,
     folder: str = "inbox",
     count: int = 10,
+    search_body: bool = False,
+    start_date: str = "",
+    end_date: str = "",
+    sender: str = "",
 ) -> str:
-    """Search for emails in Outlook using text search.
+    """Search for emails in Outlook by text.
 
-    Searches email subjects using Outlook's AppleScript filtering.
-    Results include entry_id for further operations.
+    Matches the subject (case-insensitive substring), and the body too when
+    search_body is true. Results are newest first and include entry_id for
+    further operations.
 
     Args:
-        query: The search term (case-insensitive substring match on subject).
-            Examples: "budget report", "meeting notes", "quarterly".
-        folder: Folder to search in. Default "inbox". Supports same
-            names as list_emails.
-        count: Maximum results to return. Default 10.
+        query: The search term. Examples: "budget report", "POCUS".
+        folder: Folder to search in. Default "inbox". Supports the same
+            names and "Parent/Child" paths as list_emails.
+        count: Maximum results to return. Default 10, max 500.
+        search_body: If true, also match the message body. Slower on large
+            folders; combine with start_date to keep it fast.
+        start_date: Optional. Only emails received on or after this date
+            (ISO 8601).
+        end_date: Optional. Only emails received on or before this date. A
+            bare date includes the whole day.
+        sender: Optional. Only emails whose sender address or name contains
+            this text (case-insensitive).
 
     Returns:
         JSON array of matching email summaries, or an error.
     """
-    folder_ref = resolve_folder_ref(folder)
     safe_query = escape(query)
-
-    msg_spec = f'(every message of folderRef whose subject contains "{safe_query}")'
-
-    fast_script = f'''tell application "Microsoft Outlook"
-    set folderRef to {folder_ref}
-    set msgCount to count of {msg_spec}
-    set maxCount to {count}
-    if msgCount < maxCount then set maxCount to msgCount
-    if maxCount is 0 then return ""
-    set idList to id of {msg_spec}
-    set subjectList to subject of {msg_spec}
-    set timeList to time received of {msg_spec}
-    set readList to is read of {msg_spec}
-    set senderList to {{}}
-    try
-        set senderList to sender of {msg_spec}
-    end try
-    set attLists to {{}}
-    try
-        set attLists to attachments of {msg_spec}
-    end try
-    set output to ""
-    repeat with i from 1 to maxCount
-        set msubject to ""
-        try
-            set msubject to item i of subjectList
-        end try
-        set msender to ""
-        try
-            set msender to address of (item i of senderList)
-        end try
-        set msenderName to ""
-        try
-            set msenderName to name of (item i of senderList)
-        end try
-        set mtime to ""
-        try
-            set mtime to (item i of timeList) as string
-        end try
-        set misread to false
-        try
-            set misread to item i of readList
-        end try
-        set mattcount to 0
-        try
-            set mattcount to count of (item i of attLists)
-        end try
-        set output to output & ((item i of idList) as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{RECORD_DELIM}"
-    end repeat
-    return output
-end tell'''
-
-    legacy_script = f'''tell application "Microsoft Outlook"
-    set folderRef to {folder_ref}
-    set matchMsgs to messages of folderRef whose subject contains "{safe_query}"
-    set msgCount to count of matchMsgs
-    set maxCount to {count}
-    if msgCount < maxCount then set maxCount to msgCount
-    set output to ""
-    repeat with i from 1 to maxCount
-        set m to item i of matchMsgs
-        set mid to id of m
-        set msubject to subject of m
-        set msender to ""
-        try
-            set msenderRec to sender of m
-            set msender to address of msenderRec
-        end try
-        set msenderName to ""
-        try
-            set msenderRec to sender of m
-            set msenderName to name of msenderRec
-        end try
-        set mtime to time received of m as string
-        set misread to is read of m
-        set mattcount to 0
-        try
-            set mattcount to count of attachments of m
-        end try
-        set output to output & (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{RECORD_DELIM}"
-    end repeat
-    return output
-end tell'''
+    if search_body:
+        text_condition = (f'(subject contains "{safe_query}" or '
+                          f'plain text content contains "{safe_query}")')
+    else:
+        text_condition = f'subject contains "{safe_query}"'
+    try:
+        date_conds, prelude = _date_conditions(start_date, end_date, "time received")
+    except ValueError as e:
+        return _error(str(e))
 
     try:
-        raw = await _run_with_fallback(fast_script, legacy_script)
-        if not raw:
-            return json.dumps([])
-
-        results = []
-        for record in raw.split(RECORD_DELIM):
-            record = record.strip()
-            if not record:
-                continue
-            parts = record.split(DELIM)
-            if len(parts) < 7:
-                continue
-            att_count = int(parts[6].strip()) if parts[6].strip().isdigit() else 0
-            results.append({
-                "entry_id": parts[0].strip(),
-                "subject": parts[1].strip() or "(no subject)",
-                "sender": parts[2].strip(),
-                "sender_name": parts[3].strip(),
-                "received_time": _clean(parts[4]),
-                "unread": parts[5].strip().lower() != "true",
-                "has_attachments": att_count > 0,
-                "attachment_count": att_count,
-            })
+        results = await _query_messages(folder, count, [text_condition] + date_conds,
+                                        prelude, sender)
         return json.dumps(results, indent=2, default=str)
     except Exception as e:
         return f"Error searching emails: {e}"
@@ -1037,65 +1326,104 @@ end tell'''
 # CALENDAR TOOLS
 # =====================================================================
 
+def _range(start_date: str, end_date: str, default_back: int = 0,
+           default_forward: int = 7) -> tuple[datetime, datetime]:
+    """Resolve an optional ISO date range. A bare end date includes that day."""
+    if start_date:
+        start = parse_iso(start_date, "start_date")
+    else:
+        start = datetime.now() - timedelta(days=default_back)
+    if end_date:
+        end = parse_iso(end_date, "end_date")
+        if len(end_date.strip()) <= 10:
+            end = end.replace(hour=23, minute=59, second=59)
+    else:
+        end = (start if start_date else datetime.now()) + timedelta(days=default_forward)
+    return start, end
 
-# =====================================================================
-# TOOL 10: list_events
-# =====================================================================
 
-@mcp.tool()
-async def list_events(
-    start_date: str = "",
-    end_date: str = "",
-    count: int = 20,
-) -> str:
-    """List upcoming calendar events from Outlook.
+def _event_dt(value: str) -> datetime | None:
+    for candidate in (value, parse_date(value)):
+        try:
+            return datetime.fromisoformat(candidate)
+        except (ValueError, TypeError):
+            continue
+    return None
 
-    Returns a JSON array of event summaries within a date range, sorted by
-    start time. Each summary has entry_id, subject, start, end, duration,
-    location, organizer, and attendee info.
 
-    Use entry_id from results with get_event, update_event, or delete_event.
+def _event_scripts(start: datetime, end: datetime, fetch_cap: int,
+                   subject_query: str = "", calendar: str = "") -> tuple[str, str]:
+    """Batched script returning three sections, and a simple fallback.
 
-    Args:
-        start_date: Start of date range in ISO 8601 format (e.g. "2026-02-25"
-            or "2026-02-25 09:00"). Default: now.
-        end_date: End of date range. Default: 7 days from start_date.
-        count: Maximum number of events to return. Default 20.
-
-    Returns:
-        JSON array of event summary objects.
+    Section 1: single events and modified occurrences starting in range.
+    Section 2: (series id, original start) of every modified occurrence, so
+               the computed occurrence they replace is not listed twice.
+    Section 3: recurring series that start before the range ends, with
+               their iCalendar data, expanded in Python.
     """
-    start = datetime.fromisoformat(start_date) if start_date else datetime.now()
-    end = datetime.fromisoformat(end_date) if end_date else start + timedelta(days=7)
+    subject_cond = f' and subject contains "{escape(subject_query)}"' if subject_query else ""
+    cal_setup = calendar_lines("calRef", calendar) if calendar else ""
+    of_cal = " of calRef" if calendar else ""
+    single_spec = (f"(every calendar event{of_cal} whose start time ≥ rangeStart "
+                   f"and start time ≤ rangeEnd and is recurring is false{subject_cond})")
+    series_spec = (f"(every calendar event{of_cal} whose is recurring is true "
+                   f"and start time ≤ rangeEnd{subject_cond})")
+    occ_spec = f"(every calendar event{of_cal} whose is occurrence is true)"
+    prelude = (date_component_lines("rangeStart", start) + "\n"
+               + date_component_lines("rangeEnd", end) + "\n")
 
-    # The date range is applied server-side with a whose filter on start
-    # time; the cap only bounds the payload if the range matches thousands
-    # of events. Start/end come back as ISO 8601 («class isot») so Python
-    # can re-filter, sort, and truncate deterministically.
-    fetch_cap = max(count * 3, 100)
-
-    evt_spec = ("(every calendar event whose start time ≥ rangeStart "
-                "and start time ≤ rangeEnd)")
-
-    fast_script = f'''{date_component_lines("rangeStart", start)}
-{date_component_lines("rangeEnd", end)}
-tell application "Microsoft Outlook"
-    set evtCount to count of {evt_spec}
+    fast = f'''{prelude}tell application "Microsoft Outlook"
+    {cal_setup}
+    set evtCount to count of {single_spec}
     set maxFetch to {fetch_cap}
     if evtCount < maxFetch then set maxFetch to evtCount
-    if maxFetch is 0 then return ""
-    set idList to id of {evt_spec}
-    set subjectList to subject of {evt_spec}
-    set startList to start time of {evt_spec}
-    set endList to end time of {evt_spec}
-    set alldayList to all day flag of {evt_spec}
+    set idList to {{}}
+    set subjectList to {{}}
+    set startList to {{}}
+    set endList to {{}}
+    set alldayList to {{}}
     set locList to {{}}
-    try
-        set locList to location of {evt_spec}
-    end try
     set orgList to {{}}
+    if maxFetch > 0 then
+        set idList to id of {single_spec}
+        set subjectList to subject of {single_spec}
+        set startList to start time of {single_spec}
+        set endList to end time of {single_spec}
+        set alldayList to all day flag of {single_spec}
+        try
+            set locList to location of {single_spec}
+        end try
+        try
+            set orgList to organizer of {single_spec}
+        end try
+    end if
+    set occMasters to {{}}
+    set occIds to {{}}
     try
-        set orgList to organizer of {evt_spec}
+        set occMasters to master of {occ_spec}
+        set occIds to recurrence id of {occ_spec}
+    end try
+    set sIdList to {{}}
+    set sSubjectList to {{}}
+    set sStartList to {{}}
+    set sEndList to {{}}
+    set sAlldayList to {{}}
+    set sLocList to {{}}
+    set sOrgList to {{}}
+    set sIcalList to {{}}
+    try
+        set sIdList to id of {series_spec}
+        set sSubjectList to subject of {series_spec}
+        set sStartList to start time of {series_spec}
+        set sEndList to end time of {series_spec}
+        set sAlldayList to all day flag of {series_spec}
+        set sIcalList to icalendar data of {series_spec}
+        try
+            set sLocList to location of {series_spec}
+        end try
+        try
+            set sOrgList to organizer of {series_spec}
+        end try
     end try
 end tell
 set output to ""
@@ -1106,11 +1434,11 @@ repeat with i from 1 to maxFetch
     end try
     set estart to ""
     try
-        set estart to (item i of startList) as «class isot» as string
+        set estart to (item i of startList) {ISO}
     end try
     set eend to ""
     try
-        set eend to (item i of endList) as «class isot» as string
+        set eend to (item i of endList) {ISO}
     end try
     set elocation to ""
     try
@@ -1126,103 +1454,213 @@ repeat with i from 1 to maxFetch
     end try
     set output to output & ((item i of idList) as text) & "{DELIM}" & esubject & "{DELIM}" & estart & "{DELIM}" & eend & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & (eallday as text) & "{RECORD_DELIM}"
 end repeat
+set output to output & "{SECTION_DELIM}"
+repeat with i from 1 to count of occIds
+    try
+        tell application "Microsoft Outlook" to set masterId to id of (item i of occMasters)
+        set output to output & (masterId as text) & "{DELIM}" & ((item i of occIds) {ISO}) & "{RECORD_DELIM}"
+    end try
+end repeat
+set output to output & "{SECTION_DELIM}"
+repeat with i from 1 to count of sIdList
+    set esubject to ""
+    try
+        set esubject to item i of sSubjectList
+    end try
+    set elocation to ""
+    try
+        set elocation to item i of sLocList
+    end try
+    set eorganizer to ""
+    try
+        set eorganizer to item i of sOrgList
+    end try
+    set eical to ""
+    try
+        set eical to item i of sIcalList
+    end try
+    set output to output & ((item i of sIdList) as text) & "{DELIM}" & esubject & "{DELIM}" & ((item i of sStartList) {ISO}) & "{DELIM}" & ((item i of sEndList) {ISO}) & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & ((item i of sAlldayList) as text) & "{DELIM}" & eical & "{RECORD_DELIM}"
+end repeat
 return output'''
 
-    # Fallback if this Outlook version rejects the whose-date filter:
-    # batched fetch of the first events in calendar order. The Python
-    # date filter below still applies, so out-of-range events are dropped
-    # rather than returned.
-    legacy_script = f'''tell application "Microsoft Outlook"
-    set evtCount to count of calendar events
+    # Fallback for Outlook versions that reject the batched form: the first
+    # events in calendar order, filtered in Python. No series expansion.
+    events_of = "calendar events of calRef" if calendar else "calendar events"
+    subject_filter = f' whose subject contains "{escape(subject_query)}"' if subject_query else ""
+    legacy = f'''tell application "Microsoft Outlook"
+    {cal_setup}
+    set evts to ({events_of}{subject_filter})
+    set evtCount to count of evts
     set maxFetch to {fetch_cap}
     if evtCount < maxFetch then set maxFetch to evtCount
-    if maxFetch is 0 then return ""
-    set idList to id of calendar events 1 thru maxFetch
-    set subjectList to subject of calendar events 1 thru maxFetch
-    set startList to start time of calendar events 1 thru maxFetch
-    set endList to end time of calendar events 1 thru maxFetch
-    set alldayList to all day flag of calendar events 1 thru maxFetch
-    set locList to {{}}
-    try
-        set locList to location of calendar events 1 thru maxFetch
-    end try
-    set orgList to {{}}
-    try
-        set orgList to organizer of calendar events 1 thru maxFetch
-    end try
     set output to ""
     repeat with i from 1 to maxFetch
-        set esubject to ""
-        try
-            set esubject to item i of subjectList
-        end try
-        set estart to ""
-        try
-            set estart to (item i of startList) as string
-        end try
-        set eend to ""
-        try
-            set eend to (item i of endList) as string
-        end try
+        set e to item i of evts
         set elocation to ""
         try
-            set elocation to item i of locList
+            set elocation to location of e
         end try
         set eorganizer to ""
         try
-            set eorganizer to item i of orgList
+            set eorganizer to organizer of e
         end try
-        set eallday to false
-        try
-            set eallday to item i of alldayList
-        end try
-        set output to output & ((item i of idList) as text) & "{DELIM}" & esubject & "{DELIM}" & estart & "{DELIM}" & eend & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & (eallday as text) & "{RECORD_DELIM}"
+        set output to output & ((id of e) as text) & "{DELIM}" & (subject of e) & "{DELIM}" & ((start time of e) {ISO}) & "{DELIM}" & ((end time of e) {ISO}) & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & ((all day flag of e) as text) & "{RECORD_DELIM}"
     end repeat
     return output
 end tell'''
+    return fast, legacy
 
-    def _event_dt(value: str) -> datetime | None:
-        for candidate in (value, parse_date(value)):
-            try:
-                return datetime.fromisoformat(candidate)
-            except (ValueError, TypeError):
-                continue
-        return None
 
-    try:
-        raw = await _run_with_fallback(fast_script, legacy_script)
-        if not raw:
-            return json.dumps([])
+def _event_summary(parts: list[str]) -> dict:
+    return {
+        "entry_id": parts[0].strip(),
+        "subject": parts[1].strip() or "(no subject)",
+        "start": parts[2].strip(),
+        "end": parts[3].strip(),
+        "location": _clean(parts[4]),
+        "organizer": _clean(parts[5]),
+        "all_day": parts[6].strip().lower() == "true",
+    }
 
-        events = []
-        for record in raw.split(RECORD_DELIM):
-            record = record.strip()
-            if not record:
-                continue
-            parts = record.split(DELIM)
-            if len(parts) < 7:
-                continue
-            events.append({
-                "entry_id": parts[0].strip(),
-                "subject": parts[1].strip() or "(no subject)",
-                "start": parts[2].strip(),
-                "end": parts[3].strip(),
-                "location": _clean(parts[4]),
-                "organizer": _clean(parts[5]),
-                "all_day": parts[6].strip().lower() == "true",
+
+async def _collect_events(start: datetime, end: datetime, count: int,
+                          subject_query: str = "", calendar: str = "") -> list[dict]:
+    count = _count(count, default=20)
+    fast, legacy = _event_scripts(start, end, max(count * 3, 100), subject_query, calendar)
+    raw = await _run_with_fallback(fast, legacy)
+    sections = (raw or "").split(SECTION_DELIM)
+    singles_raw = sections[0]
+    occ_raw = sections[1] if len(sections) > 1 else ""
+    series_raw = sections[2] if len(sections) > 2 else ""
+
+    events = []
+    for record in singles_raw.split(RECORD_DELIM):
+        parts = record.split(DELIM)
+        if record.strip() and len(parts) >= 7:
+            ev = _event_summary(parts)
+            ev["recurring"] = False
+            events.append(ev)
+
+    replaced: dict[str, set] = {}
+    for record in occ_raw.split(RECORD_DELIM):
+        parts = record.split(DELIM)
+        if len(parts) >= 2:
+            original = _event_dt(parts[1].strip())
+            if original:
+                replaced.setdefault(parts[0].strip(), set()).add(original.date())
+
+    for record in series_raw.split(RECORD_DELIM):
+        parts = record.split(DELIM, 7)
+        if not record.strip() or len(parts) < 8:
+            continue
+        series = _event_summary(parts)
+        first_start, first_end = _event_dt(series["start"]), _event_dt(series["end"])
+        if not first_start or not first_end:
+            continue
+        for occ_start, occ_end in expand_series(
+                first_start, first_end, parts[7], start, end,
+                replaced.get(series["entry_id"], set())):
+            occurrence = dict(series)
+            occurrence.update({
+                "start": occ_start.isoformat(),
+                "end": occ_end.isoformat(),
+                "recurring": True,
+                "series_id": series["entry_id"],
             })
+            events.append(occurrence)
 
-        # Re-filter, sort by start time, and truncate. Events whose start
-        # can't be parsed are kept (never silently dropped) and sort last.
-        filtered = []
-        for ev in events:
-            dt = _event_dt(ev["start"])
-            if dt is None or start <= dt <= end:
-                filtered.append((dt, ev))
-        filtered.sort(key=lambda pair: pair[0] or datetime.max)
-        results = [ev for _, ev in filtered[:count]]
+    # Re-filter, de-duplicate, sort by start time and truncate. Events whose
+    # start can't be parsed are kept (never silently dropped) and sort last.
+    seen, filtered = set(), []
+    for ev in events:
+        dt = _event_dt(ev["start"])
+        if dt is not None and not (start <= dt <= end):
+            continue
+        key = (ev["subject"], ev["start"])
+        if key in seen:
+            continue
+        seen.add(key)
+        filtered.append((dt, ev))
+    filtered.sort(key=lambda pair: pair[0] or datetime.max)
+    return [ev for _, ev in filtered[:count]]
 
+
+@mcp.tool()
+async def list_calendars() -> str:
+    """List the calendars in Outlook with their IDs and number of events.
+
+    Several calendars can have the same name (one per account), so pass the
+    numeric id to the calendar argument of the calendar tools when names
+    are ambiguous.
+
+    Returns:
+        JSON array of {id, name, event_count}.
+    """
+    script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with c in calendars
+        try
+            set cname to name of c
+            if cname is not missing value then
+                set output to output & ((id of c) as text) & "{DELIM}" & cname & "{DELIM}" & ((count of calendar events of c) as text) & "{RECORD_DELIM}"
+            end if
+        end try
+    end repeat
+    return output
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        results = []
+        for record in raw.split(RECORD_DELIM):
+            parts = record.split(DELIM)
+            if record.strip() and len(parts) >= 3:
+                results.append({
+                    "id": parts[0].strip(),
+                    "name": parts[1].strip(),
+                    "event_count": int(parts[2].strip()) if parts[2].strip().isdigit() else 0,
+                })
         return json.dumps(results, indent=2, default=str)
+    except Exception as e:
+        return f"Error listing calendars: {e}"
+
+
+# =====================================================================
+# TOOL 10: list_events
+# =====================================================================
+
+@mcp.tool()
+async def list_events(
+    start_date: str = "",
+    end_date: str = "",
+    count: int = 20,
+    calendar: str = "",
+) -> str:
+    """List calendar events from Outlook within a date range.
+
+    Returns a JSON array sorted by start time. Recurring meetings are
+    expanded into their occurrences in the range (recurring=true; entry_id
+    and series_id are then the series' ID, so update_event and delete_event
+    on it change the whole series). Each summary has entry_id, subject,
+    start, end (local ISO 8601), location, organizer and all_day.
+
+    Args:
+        start_date: Start of range in ISO 8601 (e.g. "2026-02-25" or
+            "2026-02-25 09:00"). Default: now.
+        end_date: End of range. A bare date includes that whole day.
+            Default: 7 days after start.
+        count: Maximum number of events to return. Default 20, max 500.
+        calendar: Optional. Calendar id or name from list_calendars.
+            Default: all calendars.
+
+    Returns:
+        JSON array of event summary objects.
+    """
+    try:
+        start, end = _range(start_date, end_date)
+        events = await _collect_events(start, end, count, calendar=calendar)
+        return json.dumps(events, indent=2, default=str)
+    except ValueError as e:
+        return _error(str(e))
     except Exception as e:
         return f"Error listing events: {e}"
 
@@ -1236,7 +1674,7 @@ async def get_event(entry_id: str) -> str:
     """Read the full details of a specific calendar event.
 
     Retrieves complete event information including body/description,
-    attendees, and recurrence status.
+    attendees, recurrence status and reminder.
 
     Args:
         entry_id: The numeric ID of the event. Get this from list_events
@@ -1245,12 +1683,16 @@ async def get_event(entry_id: str) -> str:
     Returns:
         JSON object with full event details.
     """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
     script = f'''tell application "Microsoft Outlook"
-    set e to calendar event id {entry_id}
+    set e to calendar event id {eid}
     set eid to id of e
     set esubject to subject of e
-    set estart to start time of e as string
-    set eend to end time of e as string
+    set estart to (start time of e) {ISO}
+    set eend to (end time of e) {ISO}
     set elocation to ""
     try
         set elocation to location of e
@@ -1260,46 +1702,82 @@ async def get_event(entry_id: str) -> str:
         set eorganizer to organizer of e
     end try
     set eallday to all day flag of e
-    set ebody to ""
+    set erecurring to false
     try
-        set ebody to plain text content of e
+        set erecurring to is recurring of e
+    end try
+    set ereminder to -1
+    try
+        if has reminder of e then set ereminder to reminder time of e
     end try
     set eattendees to ""
     try
-        set attList to attendees of e
-        repeat with a in attList
+        repeat with a in (attendees of e)
             set eaRec to email address of a
             set eattendees to eattendees & address of eaRec & "; "
         end repeat
     end try
-    return (eid as text) & "{DELIM}" & esubject & "{DELIM}" & estart & "{DELIM}" & eend & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & (eallday as text) & "{DELIM}" & ebody & "{DELIM}" & eattendees
+    set ebody to ""
+    try
+        set ebody to plain text content of e
+    end try
+    return (eid as text) & "{DELIM}" & esubject & "{DELIM}" & estart & "{DELIM}" & eend & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & (eallday as text) & "{DELIM}" & (erecurring as text) & "{DELIM}" & (ereminder as text) & "{DELIM}" & eattendees & "{DELIM}" & ebody
 end tell'''
 
     try:
         raw = await bridge.run(script)
-        parts = raw.split(DELIM, 8)
-        if len(parts) < 9:
-            return json.dumps({"error": "Failed to parse event data"})
-
-        result = {
-            "entry_id": parts[0].strip(),
-            "subject": parts[1].strip() or "(no subject)",
-            "start": parts[2].strip(),
-            "end": parts[3].strip(),
-            "location": _clean(parts[4]),
-            "organizer": _clean(parts[5]),
-            "all_day": parts[6].strip().lower() == "true",
-            "body": _truncate(_clean(parts[7])),
-            "attendees": parts[8].strip(),
-        }
+        parts = raw.split(DELIM, 10)
+        if len(parts) < 11:
+            return _error("Failed to parse event data")
+        result = _event_summary(parts)
+        reminder = parts[8].strip()
+        result.update({
+            "recurring": parts[7].strip().lower() == "true",
+            "reminder_minutes": int(reminder) if reminder.isdigit() else None,
+            "attendees": parts[9].strip(),
+            "body": _truncate(_clean(parts[10])),
+        })
         return json.dumps(result, indent=2, default=str)
     except Exception as e:
         return f"Error reading event: {e}"
 
 
 # =====================================================================
-# TOOL 12: create_event
+# TOOL 12: create_event / TOOL 13: create_meeting
 # =====================================================================
+
+def _event_props(subject: str, start: str, end: str, location: str, body: str,
+                 all_day: bool, reminder_minutes: int) -> str:
+    start_dt = parse_iso(start, "start")
+    end_dt = parse_iso(end, "end")
+    if all_day:
+        start_dt = start_dt.replace(hour=0, minute=0, second=0)
+        end_dt = end_dt.replace(hour=0, minute=0, second=0)
+        if end_dt <= start_dt:  # an all-day event ends at the next midnight
+            end_dt = start_dt + timedelta(days=1)
+    if end_dt < start_dt:
+        raise ValueError("end must not be before start")
+    props = (f'subject:"{escape(subject)}", start time:{format_date(start_dt)}, '
+             f'end time:{format_date(end_dt)}')
+    if location:
+        props += f', location:"{escape(location)}"'
+    if body:
+        props += f', content:"{escape(body)}"'
+    if all_day:
+        props += ", all day flag:true"
+    if reminder_minutes and int(reminder_minutes) > 0:
+        props += f", has reminder:true, reminder time:{int(reminder_minutes)}"
+    else:
+        props += ", has reminder:false"
+    return props
+
+
+def _make_event_line(props: str, calendar: str) -> str:
+    if calendar:
+        return (f"{calendar_lines('calRef', calendar)}\n"
+                f"    set newEvt to make new calendar event at calRef with properties {{{props}}}")
+    return f"set newEvt to make new calendar event with properties {{{props}}}"
+
 
 @mcp.tool()
 async def create_event(
@@ -1310,6 +1788,7 @@ async def create_event(
     body: str = "",
     all_day: bool = False,
     reminder_minutes: int = 15,
+    calendar: str = "",
 ) -> str:
     """Create a personal calendar appointment (no attendees).
 
@@ -1321,30 +1800,27 @@ async def create_event(
         subject: The event title.
         start: Start time in ISO 8601 format. Examples: "2026-02-25 14:00",
             "2026-02-25T14:00:00". For all-day events, use just the date.
-        end: End time in ISO 8601 format.
+        end: End time in ISO 8601 format. For an all-day event the same date
+            as start gives a one-day event.
         location: Optional. Event location.
         body: Optional. Description or notes for the event.
         all_day: If true, creates an all-day event. Default false.
         reminder_minutes: Minutes before the event to show a reminder.
             Default 15. Set to 0 to disable reminder.
+        calendar: Optional. Calendar id or name from list_calendars.
+            Default: the default calendar.
 
     Returns:
-        Confirmation with event subject and entry_id, or an error.
+        JSON with the new event's entry_id, subject, start and end.
     """
-    start_dt = datetime.fromisoformat(start)
-    end_dt = datetime.fromisoformat(end)
-
-    props = f'subject:"{escape(subject)}", start time:{format_date(start_dt)}, end time:{format_date(end_dt)}'
-    if location:
-        props += f', location:"{escape(location)}"'
-    if body:
-        props += f', content:"{escape(body)}"'
-    if all_day:
-        props += ', all day flag:true'
+    try:
+        props = _event_props(subject, start, end, location, body, all_day, reminder_minutes)
+    except ValueError as e:
+        return _error(str(e))
 
     script = f'''tell application "Microsoft Outlook"
-    set newEvt to make new calendar event with properties {{{props}}}
-    return (id of newEvt as text) & "{DELIM}" & (subject of newEvt) & "{DELIM}" & (start time of newEvt as string) & "{DELIM}" & (end time of newEvt as string)
+    {_make_event_line(props, calendar)}
+    return (id of newEvt as text) & "{DELIM}" & (subject of newEvt) & "{DELIM}" & ((start time of newEvt) {ISO}) & "{DELIM}" & ((end time of newEvt) {ISO})
 end tell'''
 
     try:
@@ -1362,10 +1838,6 @@ end tell'''
         return f"Error creating event: {e}"
 
 
-# =====================================================================
-# TOOL 13: create_meeting
-# =====================================================================
-
 @mcp.tool()
 async def create_meeting(
     subject: str,
@@ -1375,12 +1847,15 @@ async def create_meeting(
     location: str = "",
     body: str = "",
     optional_attendees: str = "",
+    send: bool = True,
+    reminder_minutes: int = 15,
+    calendar: str = "",
 ) -> str:
     """Create a meeting and send invitations to attendees.
 
-    Creates a calendar meeting and sends meeting requests to all specified
-    attendees. Note: invitation delivery depends on Outlook's AppleScript
-    meeting support on macOS.
+    Creates a calendar meeting with the attendees and sends the invitations
+    (send=true, default). With send=false the meeting is saved in the
+    calendar without sending, so the user can review it in Outlook first.
 
     Args:
         subject: The meeting title.
@@ -1392,39 +1867,38 @@ async def create_meeting(
         body: Optional. Meeting description or agenda.
         optional_attendees: Optional. Optional attendee emails, separated
             by semicolons.
+        send: If true (default), send the invitations now.
+        reminder_minutes: Minutes before the meeting to remind. Default 15,
+            0 for none.
+        calendar: Optional. Calendar id or name from list_calendars.
 
     Returns:
-        Confirmation that the meeting was created.
+        JSON with the meeting's entry_id and whether invitations were sent.
     """
-    start_dt = datetime.fromisoformat(start)
-    end_dt = datetime.fromisoformat(end)
+    if not required_attendees.strip():
+        return _error("At least one required attendee is needed")
+    try:
+        props = _event_props(subject, start, end, location, body, False, reminder_minutes)
+    except ValueError as e:
+        return _error(str(e))
 
-    props = f'subject:"{escape(subject)}", start time:{format_date(start_dt)}, end time:{format_date(end_dt)}'
-    if location:
-        props += f', location:"{escape(location)}"'
-    if body:
-        props += f', content:"{escape(body)}"'
-
-    attendee_lines = ""
-    for addr in required_attendees.split(";"):
-        addr = addr.strip()
-        if addr:
-            attendee_lines += f'make new required attendee at newEvt with properties {{email address:{{address:"{escape(addr)}"}}}}\n'
-    if optional_attendees:
-        for addr in optional_attendees.split(";"):
-            addr = addr.strip()
-            if addr:
-                attendee_lines += f'make new optional attendee at newEvt with properties {{email address:{{address:"{escape(addr)}"}}}}\n'
-
+    attendees = (_recipient_lines("newEvt", required_attendees, "required attendee")
+                 + _recipient_lines("newEvt", optional_attendees, "optional attendee"))
+    send_line = "    send meeting newEvt\n" if send else ""
     script = f'''tell application "Microsoft Outlook"
-    set newEvt to make new calendar event with properties {{{props}}}
-    {attendee_lines}
-    return (id of newEvt as text)
+    {_make_event_line(props, calendar)}
+{attendees}{send_line}    return (id of newEvt as text)
 end tell'''
 
     try:
-        await bridge.run(script)
-        return f"Meeting '{subject}' created with attendees: {required_attendees}"
+        raw = await bridge.run(script)
+        return json.dumps({
+            "status": "invitations_sent" if send else "saved_not_sent",
+            "entry_id": raw.strip(),
+            "subject": subject,
+            "required_attendees": required_attendees,
+            "optional_attendees": optional_attendees,
+        }, indent=2)
     except Exception as e:
         return f"Error creating meeting: {e}"
 
@@ -1441,11 +1915,14 @@ async def update_event(
     end: str = "",
     location: str = "",
     body: str = "",
+    reminder_minutes: int = -1,
+    send_updates: bool = False,
 ) -> str:
     """Update an existing calendar event.
 
     Modifies properties of an appointment or meeting. Only the fields you
-    provide will be updated — omitted fields remain unchanged.
+    provide will be updated — omitted fields remain unchanged. For a
+    recurring event the ID is the series, so the whole series changes.
 
     Args:
         entry_id: The numeric ID of the event to update.
@@ -1454,31 +1931,47 @@ async def update_event(
         end: Optional. New end time in ISO 8601 format.
         location: Optional. New location.
         body: Optional. New description/notes.
+        reminder_minutes: Optional. New reminder in minutes; 0 turns the
+            reminder off. Default -1 leaves it unchanged.
+        send_updates: If true, send the updated invitation to the attendees
+            of a meeting the user organizes. Default false.
 
     Returns:
         Confirmation with updated event details, or an error.
     """
-    set_lines = ""
-    if subject:
-        set_lines += f'set subject of e to "{escape(subject)}"\n'
-    if start:
-        start_dt = datetime.fromisoformat(start)
-        set_lines += f'set start time of e to {format_date(start_dt)}\n'
-    if end:
-        end_dt = datetime.fromisoformat(end)
-        set_lines += f'set end time of e to {format_date(end_dt)}\n'
+    try:
+        eid = validate_id(entry_id)
+        set_lines = ""
+        if subject:
+            set_lines += f'    set subject of e to "{escape(subject)}"\n'
+        if start:
+            set_lines += f"    set start time of e to {format_date(parse_iso(start, 'start'))}\n"
+        if end:
+            set_lines += f"    set end time of e to {format_date(parse_iso(end, 'end'))}\n"
+    except ValueError as e:
+        return _error(str(e))
     if location:
-        set_lines += f'set location of e to "{escape(location)}"\n'
+        set_lines += f'    set location of e to "{escape(location)}"\n'
     if body:
-        set_lines += f'set content of e to "{escape(body)}"\n'
+        set_lines += f'    set content of e to "{escape(body)}"\n'
+    if reminder_minutes is not None and int(reminder_minutes) >= 0:
+        if int(reminder_minutes) == 0:
+            set_lines += "    set has reminder of e to false\n"
+        else:
+            set_lines += ("    set has reminder of e to true\n"
+                          f"    set reminder time of e to {int(reminder_minutes)}\n")
 
     if not set_lines:
-        return json.dumps({"error": "No fields to update"})
+        return _error("No fields to update")
+    send_line = "    send meeting e\n" if send_updates else ""
 
     script = f'''tell application "Microsoft Outlook"
-    set e to calendar event id {entry_id}
-    {set_lines}
-    return (id of e as text) & "{DELIM}" & (subject of e) & "{DELIM}" & (start time of e as string) & "{DELIM}" & (end time of e as string) & "{DELIM}" & (location of e)
+    set e to calendar event id {eid}
+{set_lines}{send_line}    set elocation to ""
+    try
+        set elocation to location of e
+    end try
+    return (id of e as text) & "{DELIM}" & (subject of e) & "{DELIM}" & ((start time of e) {ISO}) & "{DELIM}" & ((end time of e) {ISO}) & "{DELIM}" & elocation
 end tell'''
 
     try:
@@ -1486,11 +1979,12 @@ end tell'''
         parts = raw.split(DELIM)
         result = {
             "status": "updated",
-            "entry_id": parts[0].strip() if len(parts) > 0 else entry_id,
+            "entry_id": parts[0].strip() if len(parts) > 0 else str(eid),
             "subject": parts[1].strip() if len(parts) > 1 else "",
             "start": parts[2].strip() if len(parts) > 2 else "",
             "end": parts[3].strip() if len(parts) > 3 else "",
             "location": _clean(parts[4]) if len(parts) > 4 else "",
+            "updates_sent": send_updates,
         }
         return json.dumps(result, indent=2, default=str)
     except Exception as e:
@@ -1502,27 +1996,38 @@ end tell'''
 # =====================================================================
 
 @mcp.tool()
-async def delete_event(entry_id: str) -> str:
+async def delete_event(entry_id: str, notify_attendees: bool = False) -> str:
     """Delete a calendar event.
 
-    For personal appointments, the event is simply deleted. For meetings,
-    the event is removed from your calendar.
+    For personal appointments, the event is simply deleted. For a meeting
+    the user organizes, notify_attendees=true cancels it and sends the
+    cancellation to the attendees. For a recurring event the ID is the
+    series, so the whole series is deleted.
 
     Args:
         entry_id: The numeric ID of the event to delete.
+        notify_attendees: If true, send a cancellation (meetings the user
+            organizes). Default false.
 
     Returns:
         Confirmation with the event subject, or an error.
     """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    action = "cancel meeting e" if notify_attendees else "delete e"
     script = f'''tell application "Microsoft Outlook"
-    set e to calendar event id {entry_id}
+    set e to calendar event id {eid}
     set esubject to subject of e
-    delete e
+    {action}
     return esubject
 end tell'''
 
     try:
         subject = await bridge.run(script)
+        if notify_attendees:
+            return f"Meeting cancelled and attendees notified: '{subject}'"
         return f"Event deleted: '{subject}'"
     except Exception as e:
         return f"Error deleting event: {e}"
@@ -1538,126 +2043,179 @@ async def search_events(
     start_date: str = "",
     end_date: str = "",
     count: int = 10,
+    calendar: str = "",
 ) -> str:
-    """Search for calendar events by keyword.
+    """Search for calendar events by keyword within a date range.
 
-    Searches event subjects within a date range.
+    Matches event subjects (case-insensitive substring). Recurring meetings
+    are expanded into their occurrences in the range, as in list_events.
 
     Args:
-        query: The search term (case-insensitive substring match on subject).
-            Examples: "standup", "review", "1:1".
+        query: The search term. Examples: "standup", "review", "1:1".
         start_date: Start of search range in ISO 8601 format. Default: 30
             days ago.
         end_date: End of search range. Default: 30 days from now.
-        count: Maximum results to return. Default 10.
+        count: Maximum results to return. Default 10, max 500.
+        calendar: Optional. Calendar id or name from list_calendars.
 
     Returns:
-        JSON array of matching event summaries.
+        JSON array of matching event summaries, sorted by start time.
     """
-    safe_query = escape(query)
-
-    evt_spec = f'(every calendar event whose subject contains "{safe_query}")'
-
-    fast_script = f'''tell application "Microsoft Outlook"
-    set evtCount to count of {evt_spec}
-    set maxCount to {count}
-    if evtCount < maxCount then set maxCount to evtCount
-    if maxCount is 0 then return ""
-    set idList to id of {evt_spec}
-    set subjectList to subject of {evt_spec}
-    set startList to start time of {evt_spec}
-    set endList to end time of {evt_spec}
-    set alldayList to all day flag of {evt_spec}
-    set locList to {{}}
-    try
-        set locList to location of {evt_spec}
-    end try
-    set orgList to {{}}
-    try
-        set orgList to organizer of {evt_spec}
-    end try
-    set output to ""
-    repeat with i from 1 to maxCount
-        set esubject to ""
-        try
-            set esubject to item i of subjectList
-        end try
-        set estart to ""
-        try
-            set estart to (item i of startList) as string
-        end try
-        set eend to ""
-        try
-            set eend to (item i of endList) as string
-        end try
-        set elocation to ""
-        try
-            set elocation to item i of locList
-        end try
-        set eorganizer to ""
-        try
-            set eorganizer to item i of orgList
-        end try
-        set eallday to false
-        try
-            set eallday to item i of alldayList
-        end try
-        set output to output & ((item i of idList) as text) & "{DELIM}" & esubject & "{DELIM}" & estart & "{DELIM}" & eend & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & (eallday as text) & "{RECORD_DELIM}"
-    end repeat
-    return output
-end tell'''
-
-    legacy_script = f'''tell application "Microsoft Outlook"
-    set evts to calendar events whose subject contains "{safe_query}"
-    set evtCount to count of evts
-    set maxCount to {count}
-    if evtCount < maxCount then set maxCount to evtCount
-    set output to ""
-    repeat with i from 1 to maxCount
-        set e to item i of evts
-        set eid to id of e
-        set esubject to subject of e
-        set estart to start time of e as string
-        set eend to end time of e as string
-        set elocation to ""
-        try
-            set elocation to location of e
-        end try
-        set eorganizer to ""
-        try
-            set eorganizer to organizer of e
-        end try
-        set eallday to all day flag of e
-        set output to output & (eid as text) & "{DELIM}" & esubject & "{DELIM}" & estart & "{DELIM}" & eend & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & (eallday as text) & "{RECORD_DELIM}"
-    end repeat
-    return output
-end tell'''
-
+    if not query.strip():
+        return _error("query must not be empty")
     try:
-        raw = await _run_with_fallback(fast_script, legacy_script)
-        if not raw:
-            return json.dumps([])
-
-        results = []
-        for record in raw.split(RECORD_DELIM):
-            record = record.strip()
-            if not record:
-                continue
-            parts = record.split(DELIM)
-            if len(parts) < 7:
-                continue
-            results.append({
-                "entry_id": parts[0].strip(),
-                "subject": parts[1].strip() or "(no subject)",
-                "start": parts[2].strip(),
-                "end": parts[3].strip(),
-                "location": _clean(parts[4]),
-                "organizer": _clean(parts[5]),
-                "all_day": parts[6].strip().lower() == "true",
-            })
-        return json.dumps(results, indent=2, default=str)
+        if start_date or end_date:
+            start, end = _range(start_date, end_date, default_forward=30)
+        else:
+            start, end = _range("", "", default_back=30, default_forward=30)
+        events = await _collect_events(start, end, count, subject_query=query,
+                                       calendar=calendar)
+        return json.dumps(events, indent=2, default=str)
+    except ValueError as e:
+        return _error(str(e))
     except Exception as e:
         return f"Error searching events: {e}"
+
+
+# =====================================================================
+# respond_to_meeting / get_free_busy
+# =====================================================================
+
+@mcp.tool()
+async def respond_to_meeting(
+    entry_id: str,
+    response: str,
+    comment: str = "",
+    send_response: bool = True,
+) -> str:
+    """Accept, tentatively accept or decline a meeting invitation.
+
+    Args:
+        entry_id: The numeric ID of the meeting's calendar event (from
+            list_events or search_events).
+        response: "accept", "tentative" or "decline".
+        comment: Optional. A message to the organizer with the response.
+        send_response: If true (default), send the response to the
+            organizer. If false, only update the user's own calendar.
+
+    Returns:
+        Confirmation with the meeting subject, or an error.
+    """
+    commands = {
+        "accept": "accept meeting",
+        "tentative": "accept tentatively meeting",
+        "decline": "decline meeting",
+    }
+    key = response.lower().strip()
+    if key in ("accepted", "yes"):
+        key = "accept"
+    elif key in ("tentatively", "maybe", "tentatively accept"):
+        key = "tentative"
+    elif key in ("declined", "no"):
+        key = "decline"
+    if key not in commands:
+        return _error("response must be 'accept', 'tentative' or 'decline'")
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    flag = "true" if send_response else "false"
+    script = f'''tell application "Microsoft Outlook"
+    set e to calendar event id {eid}
+    set esubject to subject of e
+    {commands[key]} e comment "{escape(comment)}" sending response {flag}
+    return esubject
+end tell'''
+    try:
+        subject = await bridge.run(script)
+        sent = "response sent" if send_response else "no response sent"
+        return f"Meeting '{subject}': {key} ({sent})"
+    except Exception as e:
+        return f"Error responding to meeting: {e}"
+
+
+@mcp.tool()
+async def get_free_busy(
+    attendees: str,
+    start: str,
+    end: str,
+    interval_minutes: int = 30,
+    account: str = "",
+) -> str:
+    """Look up free/busy time for one or more people on Exchange.
+
+    Use it to find a time when everyone is free before create_meeting.
+    Subjects and locations are only returned for people who share their
+    calendar details with the user.
+
+    Args:
+        attendees: Email addresses, separated by semicolons. Include the
+            user's own address to see their own calendar.
+        start: Start of the range in ISO 8601 (e.g. "2026-12-16 08:00").
+        end: End of the range in ISO 8601.
+        interval_minutes: Length of each time slot. Default 30, min 5.
+        account: Optional. Email of the Exchange account to query with.
+            Default: the first Exchange account.
+
+    Returns:
+        JSON array per attendee: {attendee, slots: [{start, end, status,
+        subject, location}]}, status being free, busy, tentative, oof or
+        workingElsewhere as Exchange reports it.
+    """
+    people = [a.strip() for a in attendees.split(";") if a.strip()]
+    if not people:
+        return _error("At least one attendee is needed")
+    try:
+        range_start = parse_iso(start, "start")
+        range_end = parse_iso(end, "end")
+    except ValueError as e:
+        return _error(str(e))
+    if range_end <= range_start:
+        return _error("end must be after start")
+    interval = max(5, int(interval_minutes))
+    slots = -(-int((range_end - range_start).total_seconds() // 60) // interval)
+    if slots > 2000:
+        return _error("Range too long for this interval; use fewer slots")
+    people_list = ", ".join(f'"{escape(p)}"' for p in people)
+
+    script = f'''{date_component_lines("rangeStart", range_start)}
+{date_component_lines("rangeEnd", range_end)}
+tell application "Microsoft Outlook"
+    {exchange_account_lines("acct", account)}
+    set fb to query freebusy acct for attendees {{{people_list}}} range start time rangeStart range end time rangeEnd interval {interval}
+end tell
+set output to ""
+repeat with x in fb
+    set output to output & (x as text) & "{DELIM}"
+end repeat
+return output'''
+
+    try:
+        raw = await bridge.run(script)
+        tokens = raw.split(DELIM)
+        if tokens and tokens[-1] == "":
+            tokens = tokens[:-1]
+        results, i = [], 0
+        while i < len(tokens):
+            attendee = tokens[i].strip()
+            details = tokens[i + 2:i + 2 + 3 * slots]
+            entry = {"attendee": attendee, "slots": []}
+            for k in range(len(details) // 3):
+                slot_start = range_start + timedelta(minutes=k * interval)
+                slot_end = min(slot_start + timedelta(minutes=interval), range_end)
+                subject, location, status = details[3 * k:3 * k + 3]
+                entry["slots"].append({
+                    "start": slot_start.isoformat(),
+                    "end": slot_end.isoformat(),
+                    "status": status.strip() or "unknown",
+                    "subject": subject.strip(),
+                    "location": location.strip(),
+                })
+            results.append(entry)
+            i += 2 + 3 * slots
+        return json.dumps(results, indent=2, default=str)
+    except Exception as e:
+        return f"Error querying free/busy: {e}"
 
 
 # =====================================================================
@@ -1672,16 +2230,17 @@ async def list_tasks(
     """List tasks from the Outlook Tasks folder.
 
     Returns a JSON array of task summaries. Each task includes entry_id,
-    subject, due_date, and completion status.
+    subject, due_date (local ISO 8601), completion status and priority.
 
     Args:
         include_completed: If true, include completed tasks. Default false
             (only pending/in-progress tasks).
-        count: Maximum number of tasks to return. Default 20.
+        count: Maximum number of tasks to return. Default 20, max 500.
 
     Returns:
         JSON array of task summary objects.
     """
+    count = _count(count, default=20)
     completed_filter = "" if include_completed else " whose todo flag is not completed"
 
     if include_completed:
@@ -1710,7 +2269,7 @@ async def list_tasks(
         end try
         set tdue to ""
         try
-            set tdue to (item i of dueList) as string
+            set tdue to (item i of dueList) {ISO}
         end try
         set tflag to ""
         try
@@ -1737,7 +2296,7 @@ end tell'''
         set tname to name of t
         set tdue to ""
         try
-            set tdue to due date of t as string
+            set tdue to (due date of t) {ISO}
         end try
         set tflag to todo flag of t
         set tpriority to priority of t
@@ -1781,32 +2340,36 @@ async def get_task(entry_id: str) -> str:
     Returns:
         JSON object with full task details including body.
     """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
     script = f'''tell application "Microsoft Outlook"
-    set t to task id {entry_id}
+    set t to task id {eid}
     set tid to id of t
     set tname to name of t
     set tdue to ""
     try
-        set tdue to due date of t as string
+        set tdue to (due date of t) {ISO}
     end try
     set tflag to todo flag of t
     set tpriority to priority of t
+    set tstartdate to ""
+    try
+        set tstartdate to (start date of t) {ISO}
+    end try
     set tbody to ""
     try
         set tbody to plain text content of t
     end try
-    set tstartdate to ""
-    try
-        set tstartdate to start date of t as string
-    end try
-    return (tid as text) & "{DELIM}" & tname & "{DELIM}" & tdue & "{DELIM}" & (tflag as text) & "{DELIM}" & (tpriority as text) & "{DELIM}" & tbody & "{DELIM}" & tstartdate
+    return (tid as text) & "{DELIM}" & tname & "{DELIM}" & tdue & "{DELIM}" & (tflag as text) & "{DELIM}" & (tpriority as text) & "{DELIM}" & tstartdate & "{DELIM}" & tbody
 end tell'''
 
     try:
         raw = await bridge.run(script)
         parts = raw.split(DELIM, 6)
         if len(parts) < 7:
-            return json.dumps({"error": "Failed to parse task data"})
+            return _error("Failed to parse task data")
 
         result = {
             "entry_id": parts[0].strip(),
@@ -1814,8 +2377,8 @@ end tell'''
             "due_date": _clean(parts[2]) or None,
             "complete": parts[3].strip() == "completed",
             "priority": parts[4].strip(),
-            "body": _truncate(_clean(parts[5])),
-            "start_date": _clean(parts[6]) or None,
+            "start_date": _clean(parts[5]) or None,
+            "body": _truncate(_clean(parts[6])),
         }
         return json.dumps(result, indent=2, default=str)
     except Exception as e:
@@ -1845,8 +2408,10 @@ async def create_task(
 
     props = f'name:"{escape(subject)}", priority:{imp_val}'
     if due_date:
-        due_dt = datetime.fromisoformat(due_date)
-        props += f', due date:{format_date(due_dt)}'
+        try:
+            props += f", due date:{format_date(parse_iso(due_date, 'due_date'))}"
+        except ValueError as e:
+            return _error(str(e))
     if body:
         props += f', content:"{escape(body)}"'
 
@@ -1869,11 +2434,27 @@ end tell'''
         return f"Error creating task: {e}"
 
 
+async def _task_action(entry_id: str, action_lines: str, label: str) -> str:
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set t to task id {eid}
+    set tname to name of t
+    {action_lines}
+    return tname
+end tell'''
+    try:
+        name = await bridge.run(script)
+        return f"Task {label}: '{name}'"
+    except Exception as e:
+        return f"Error: task could not be {label}: {e}"
+
+
 @mcp.tool()
 async def complete_task(entry_id: str) -> str:
     """Mark a task as complete.
-
-    Sets the task status to complete.
 
     Args:
         entry_id: The numeric ID of the task.
@@ -1881,17 +2462,7 @@ async def complete_task(entry_id: str) -> str:
     Returns:
         Confirmation with the task subject.
     """
-    script = f'''tell application "Microsoft Outlook"
-    set t to task id {entry_id}
-    set todo flag of t to completed
-    return name of t
-end tell'''
-
-    try:
-        name = await bridge.run(script)
-        return f"Task completed: '{name}'"
-    except Exception as e:
-        return f"Error completing task: {e}"
+    return await _task_action(entry_id, "set todo flag of t to completed", "completed")
 
 
 @mcp.tool()
@@ -1904,18 +2475,7 @@ async def delete_task(entry_id: str) -> str:
     Returns:
         Confirmation with the task subject.
     """
-    script = f'''tell application "Microsoft Outlook"
-    set t to task id {entry_id}
-    set tname to name of t
-    delete t
-    return tname
-end tell'''
-
-    try:
-        name = await bridge.run(script)
-        return f"Task deleted: '{name}'"
-    except Exception as e:
-        return f"Error deleting task: {e}"
+    return await _task_action(entry_id, "delete t", "deleted")
 
 
 # =====================================================================
@@ -1930,34 +2490,33 @@ async def list_attachments(entry_id: str) -> str:
         entry_id: The numeric ID of the email to check for attachments.
 
     Returns:
-        JSON array of attachment objects with index and filename.
+        JSON array of attachment objects with index, filename and size.
     """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
     script = f'''tell application "Microsoft Outlook"
-    set m to message id {entry_id}
+    set m to message id {eid}
     set attList to attachments of m
-    set attCount to count of attList
     set output to ""
-    repeat with i from 1 to attCount
+    repeat with i from 1 to count of attList
         set a to item i of attList
-        set aname to name of a
-        set asize to file size of a
-        set output to output & (i as text) & "{DELIM}" & aname & "{DELIM}" & (asize as text) & "{RECORD_DELIM}"
+        set asize to 0
+        try
+            set asize to file size of a
+        end try
+        set output to output & (i as text) & "{DELIM}" & (name of a) & "{DELIM}" & (asize as text) & "{RECORD_DELIM}"
     end repeat
     return output
 end tell'''
 
     try:
         raw = await bridge.run(script)
-        if not raw:
-            return json.dumps([])
-
         results = []
-        for record in raw.split(RECORD_DELIM):
-            record = record.strip()
-            if not record:
-                continue
+        for record in (raw or "").split(RECORD_DELIM):
             parts = record.split(DELIM)
-            if len(parts) < 3:
+            if not record.strip() or len(parts) < 3:
                 continue
             results.append({
                 "index": int(parts[0].strip()) if parts[0].strip().isdigit() else 0,
@@ -1969,6 +2528,36 @@ end tell'''
         return f"Error listing attachments: {e}"
 
 
+_UNSAFE_FILENAME = re.compile(r'[\x00-\x1f\x7f/\\:]')
+
+
+def safe_attachment_path(directory: str, name: str) -> str:
+    """A path for an attachment inside `directory` that overwrites nothing.
+
+    The attachment name comes from the sender, so it is reduced to a plain
+    file name (no directories, no control characters, no leading dots) and
+    the result is checked to stay inside the directory. If the name is
+    taken, " (1)", " (2)" ... is added before the extension.
+    """
+    base = os.path.basename(name.replace("\\", "/"))
+    base = _UNSAFE_FILENAME.sub("_", base).strip().lstrip(".").strip()
+    if not base:
+        base = "attachment"
+    if len(base) > 200:
+        stem, ext = os.path.splitext(base)
+        base = stem[:200 - len(ext)] + ext
+    directory = os.path.realpath(directory)
+    stem, ext = os.path.splitext(base)
+    candidate = os.path.join(directory, base)
+    n = 1
+    while os.path.lexists(candidate):
+        candidate = os.path.join(directory, f"{stem} ({n}){ext}")
+        n += 1
+    if os.path.dirname(os.path.realpath(candidate)) != directory:
+        raise ValueError(f"Refusing to save outside {directory}: {name!r}")
+    return candidate
+
+
 @mcp.tool()
 async def save_attachment(
     entry_id: str,
@@ -1977,7 +2566,9 @@ async def save_attachment(
 ) -> str:
     """Save an attachment from an email to disk.
 
-    Downloads the specified attachment to a local directory.
+    The file name is taken from the attachment but made safe: it cannot
+    point outside save_directory, and an existing file is never overwritten
+    (a number is added to the name instead).
 
     Args:
         entry_id: The numeric ID of the email containing the attachment.
@@ -1987,56 +2578,219 @@ async def save_attachment(
             Downloads folder.
 
     Returns:
-        The full file path where the attachment was saved, or an error.
+        JSON with the saved file's name and full path, or an error.
     """
-    if not save_directory:
-        save_directory = os.path.join(os.path.expanduser("~"), "Downloads")
-    os.makedirs(save_directory, exist_ok=True)
+    try:
+        eid = validate_id(entry_id)
+        index = int(attachment_index)
+        if index < 1:
+            raise ValueError("attachment_index must be 1 or more")
+    except (ValueError, TypeError) as e:
+        return _error(str(e))
 
-    # Use POSIX path for AppleScript
-    save_dir_posix = save_directory
+    directory = os.path.expanduser(save_directory) if save_directory else \
+        os.path.join(os.path.expanduser("~"), "Downloads")
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as e:
+        return _error(f"Cannot use save_directory: {e}")
 
-    script = f'''tell application "Microsoft Outlook"
-    set m to message id {entry_id}
-    set attList to attachments of m
-    set attCount to count of attList
-    if attCount < {attachment_index} then return "ERROR:Only " & attCount & " attachment(s), requested index {attachment_index}"
-    set a to item {attachment_index} of attList
-    set aname to name of a
-    set savePath to POSIX file "{escape(save_dir_posix)}/{escape("__PLACEHOLDER__")}"
-    save a in file ((POSIX path of (POSIX file "{escape(save_dir_posix)}")) & aname)
-    return aname
-end tell'''
-
-    # Simpler approach: save to known path
-    script = f'''tell application "Microsoft Outlook"
-    set m to message id {entry_id}
-    set attList to attachments of m
-    set attCount to count of attList
-    if attCount < {attachment_index} then return "ERROR:Only " & attCount & " attachment(s)"
-    set a to item {attachment_index} of attList
-    set aname to name of a
-    set savePath to "{escape(save_dir_posix)}/" & aname
-    save a in savePath
-    return aname & "{DELIM}" & savePath
+    name_script = f'''tell application "Microsoft Outlook"
+    set attList to attachments of (message id {eid})
+    if (count of attList) < {index} then return "ERROR:Only " & (count of attList) & " attachment(s)"
+    return name of item {index} of attList
 end tell'''
 
     try:
-        raw = await bridge.run(script)
-        if raw.startswith("ERROR:"):
-            return raw
-
-        parts = raw.split(DELIM)
-        filename = parts[0].strip() if len(parts) > 0 else "unknown"
-        save_path = os.path.join(save_directory, filename)
-        result = {
+        name = await bridge.run(name_script)
+        if name.startswith("ERROR:"):
+            return _error(name[len("ERROR:"):])
+        target = safe_attachment_path(directory, name)
+        save_script = f'''tell application "Microsoft Outlook"
+    set a to item {index} of (attachments of (message id {eid}))
+    save a in (POSIX file "{escape(target)}")
+    return "ok"
+end tell'''
+        await bridge.run(save_script)
+        return json.dumps({
             "status": "saved",
-            "filename": filename,
-            "path": save_path,
-        }
-        return json.dumps(result, indent=2, default=str)
+            "filename": os.path.basename(target),
+            "original_name": name,
+            "path": target,
+        }, indent=2, default=str)
     except Exception as e:
         return f"Error saving attachment: {e}"
+
+
+# =====================================================================
+# ACCOUNT TOOLS: out of office, directory lookup
+# =====================================================================
+
+@mcp.tool()
+async def get_out_of_office(account: str = "") -> str:
+    """Check the Exchange out-of-office (automatic reply) settings.
+
+    Args:
+        account: Optional. Email of the Exchange account. Default: the first
+            Exchange account.
+
+    Returns:
+        JSON with enabled, scheduled, start, end, internal and external
+        messages and who receives external replies.
+    """
+    script = f'''tell application "Microsoft Outlook"
+    {exchange_account_lines("acct", account)}
+    set ar to query autoreply data acct
+    set s to ""
+    try
+        set s to (start on of ar) {ISO}
+    end try
+    set t to ""
+    try
+        set t to (end on of ar) {ISO}
+    end try
+    set im to ""
+    try
+        set im to autoreply message of ar
+    end try
+    set em to ""
+    try
+        set em to external message of ar
+    end try
+    return ((enabled of ar) as text) & "{DELIM}" & ((scheduled of ar) as text) & "{DELIM}" & s & "{DELIM}" & t & "{DELIM}" & ((send to external of ar) as text) & "{DELIM}" & ((send only to known of ar) as text) & "{DELIM}" & im & "{DELIM}" & em
+end tell'''
+    try:
+        parts = (await bridge.run(script)).split(DELIM, 7)
+        if len(parts) < 8:
+            return _error("Failed to parse out-of-office data")
+        return json.dumps({
+            "enabled": parts[0].strip() == "true",
+            "scheduled": parts[1].strip() == "true",
+            "start": _clean(parts[2]) or None,
+            "end": _clean(parts[3]) or None,
+            "reply_to_external": parts[4].strip() == "true",
+            "external_only_known_senders": parts[5].strip() == "true",
+            "internal_message": _html_to_text(_clean(parts[6])),
+            "external_message": _html_to_text(_clean(parts[7])),
+        }, indent=2)
+    except Exception as e:
+        return f"Error reading out-of-office settings: {e}"
+
+
+@mcp.tool()
+async def set_out_of_office(
+    enabled: bool,
+    internal_message: str = "",
+    external_message: str = "",
+    start: str = "",
+    end: str = "",
+    reply_to_external: bool = True,
+    external_only_known_senders: bool = False,
+    account: str = "",
+) -> str:
+    """Turn the Exchange out-of-office (automatic reply) on or off.
+
+    Automatic replies go out to everyone who writes to the user, so confirm
+    the message text and dates with the user before turning it on.
+
+    Args:
+        enabled: True to turn automatic replies on, false to turn them off.
+        internal_message: Reply to senders in the organization. Required
+            when enabling.
+        external_message: Reply to outside senders. Default: the internal
+            message.
+        start: Optional. ISO 8601 start; with end, schedules the replies.
+        end: Optional. ISO 8601 end.
+        reply_to_external: Whether outside senders get a reply. Default true.
+        external_only_known_senders: Reply only to outside senders in the
+            user's contacts. Default false.
+        account: Optional. Email of the Exchange account.
+
+    Returns:
+        Confirmation of the new state, or an error.
+    """
+    if not enabled:
+        props = "enabled:false"
+    else:
+        if not internal_message.strip():
+            return _error("internal_message is required to turn on automatic replies")
+        props = (f'enabled:true, autoreply message:"{escape(internal_message)}", '
+                 f'external message:"{escape(external_message or internal_message)}", '
+                 f"send to external:{'true' if reply_to_external else 'false'}, "
+                 f"send only to known:{'true' if external_only_known_senders else 'false'}")
+    prelude = ""
+    if enabled and (start or end):
+        if not (start and end):
+            return _error("Give both start and end to schedule automatic replies")
+        try:
+            start_dt, end_dt = parse_iso(start, "start"), parse_iso(end, "end")
+        except ValueError as e:
+            return _error(str(e))
+        if end_dt <= start_dt:
+            return _error("end must be after start")
+        prelude = (date_component_lines("oofStart", start_dt) + "\n"
+                   + date_component_lines("oofEnd", end_dt) + "\n")
+        props += ", scheduled:true, start on:oofStart, end on:oofEnd"
+    elif enabled:
+        props += ", scheduled:false"
+
+    script = f'''{prelude}tell application "Microsoft Outlook"
+    {exchange_account_lines("acct", account)}
+    set autoreply data acct new data {{{props}}}
+    return "ok"
+end tell'''
+    try:
+        await bridge.run(script)
+        if not enabled:
+            return "Automatic replies turned off"
+        when = f" from {start} to {end}" if start else ""
+        return f"Automatic replies turned on{when}"
+    except Exception as e:
+        return f"Error setting out-of-office: {e}"
+
+
+@mcp.tool()
+async def resolve_names(name: str, account: str = "") -> str:
+    """Look up people in the organization's directory (Exchange GAL).
+
+    Use it to turn a person's name into an email address, e.g. before
+    create_meeting or send_email.
+
+    Args:
+        name: Full or partial name or email address to search for.
+        account: Optional. Email of the Exchange account to search with.
+
+    Returns:
+        JSON array of {name, address}.
+    """
+    if not name.strip():
+        return _error("name must not be empty")
+    script = f'''tell application "Microsoft Outlook"
+    {exchange_account_lines("acct", account)}
+    set found to resolve names acct for name "{escape(name)}"
+    set output to ""
+    repeat with r in found
+        set rName to ""
+        set rAddr to ""
+        try
+            set rRec to contents of r
+            set rName to name of rRec
+            set rAddr to address of rRec
+        end try
+        set output to output & rName & "{DELIM}" & rAddr & "{RECORD_DELIM}"
+    end repeat
+    return output
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        results = []
+        for record in (raw or "").split(RECORD_DELIM):
+            parts = record.split(DELIM)
+            if record.strip() and len(parts) >= 2:
+                results.append({"name": _clean(parts[0]), "address": _clean(parts[1])})
+        return json.dumps(results, indent=2, default=str)
+    except Exception as e:
+        return f"Error resolving names: {e}"
 
 
 # =====================================================================
