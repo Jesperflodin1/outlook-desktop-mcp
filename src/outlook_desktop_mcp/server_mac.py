@@ -397,11 +397,13 @@ end tell'''
         set msubject to subject of m
         set msender to ""
         try
-            set msender to address of sender of m
+            set msenderRec to sender of m
+            set msender to address of msenderRec
         end try
         set msenderName to ""
         try
-            set msenderName to name of sender of m
+            set msenderRec to sender of m
+            set msenderName to name of msenderRec
         end try
         set mtime to time received of m as string
         set misread to is read of m
@@ -488,11 +490,13 @@ async def read_email(
     set msubject to subject of m
     set msender to ""
     try
-        set msender to address of sender of m
+        set msenderRec to sender of m
+        set msender to address of msenderRec
     end try
     set msenderName to ""
     try
-        set msenderName to name of sender of m
+        set msenderRec to sender of m
+        set msenderName to name of msenderRec
     end try
     set mtime to time received of m as string
     set misread to is read of m
@@ -504,14 +508,16 @@ async def read_email(
     try
         set recips to to recipients of m
         repeat with r in recips
-            set mto to mto & address of r & "; "
+            set eaRec to email address of r
+            set mto to mto & address of eaRec & "; "
         end repeat
     end try
     set mcc to ""
     try
         set recips to cc recipients of m
         repeat with r in recips
-            set mcc to mcc & address of r & "; "
+            set eaRec to email address of r
+            set mcc to mcc & address of eaRec & "; "
         end repeat
     end try
     set mbody to ""
@@ -532,11 +538,13 @@ end tell'''
     set msubject to subject of m
     set msender to ""
     try
-        set msender to address of sender of m
+        set msenderRec to sender of m
+        set msender to address of msenderRec
     end try
     set msenderName to ""
     try
-        set msenderName to name of sender of m
+        set msenderRec to sender of m
+        set msenderName to name of msenderRec
     end try
     set mtime to time received of m as string
     set misread to is read of m
@@ -548,14 +556,16 @@ end tell'''
     try
         set recips to to recipients of m
         repeat with r in recips
-            set mto to mto & address of r & "; "
+            set eaRec to email address of r
+            set mto to mto & address of eaRec & "; "
         end repeat
     end try
     set mcc to ""
     try
         set recips to cc recipients of m
         repeat with r in recips
-            set mcc to mcc & address of r & "; "
+            set eaRec to email address of r
+            set mcc to mcc & address of eaRec & "; "
         end repeat
     end try
     set mbody to ""
@@ -975,11 +985,13 @@ end tell'''
         set msubject to subject of m
         set msender to ""
         try
-            set msender to address of sender of m
+            set msenderRec to sender of m
+            set msender to address of msenderRec
         end try
         set msenderName to ""
         try
-            set msenderName to name of sender of m
+            set msenderRec to sender of m
+            set msenderName to name of msenderRec
         end try
         set mtime to time received of m as string
         set misread to is read of m
@@ -1256,7 +1268,8 @@ async def get_event(entry_id: str) -> str:
     try
         set attList to attendees of e
         repeat with a in attList
-            set eattendees to eattendees & address of a & "; "
+            set eaRec to email address of a
+            set eattendees to eattendees & address of eaRec & "; "
         end repeat
     end try
     return (eid as text) & "{DELIM}" & esubject & "{DELIM}" & estart & "{DELIM}" & eend & "{DELIM}" & elocation & "{DELIM}" & eorganizer & "{DELIM}" & (eallday as text) & "{DELIM}" & ebody & "{DELIM}" & eattendees
