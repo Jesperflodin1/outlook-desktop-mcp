@@ -72,6 +72,46 @@ def test_unwrap_safelinks_only():
     assert unwrap("https://evil.example/?url=https://x") == "https://evil.example/?url=https://x"
     assert unwrap("https://safelinks.protection.outlook.com.evil.example/?url=https://x") \
         == "https://safelinks.protection.outlook.com.evil.example/?url=https://x"
+    upper = "HTTPS://EUR03.SAFELINKS.PROTECTION.OUTLOOK.COM/?url=https%3A%2F%2Fa.example"
+    assert unwrap(upper) == "https://a.example"
+
+
+SL = "eur03.safelinks.protection.outlook.com"
+INNER = "url=https%3A%2F%2Fgood.example%2F"
+
+
+@pytest.mark.parametrize("url", [
+    # A browser reads "\" as "/" and opens evil.example.
+    f"https://evil.example\\@{SL}/?{INNER}",
+    f"https://evil.example\\.{SL}/?{INNER}",
+    # User info before the host.
+    f"https://evil.example@{SL}/?{INNER}",
+    f"https://{SL}:x@{SL}/?{INNER}",
+    # Not https.
+    f"http://{SL}/?{INNER}",
+    f"javascript://{SL}/?{INNER}",
+    # Whitespace or control characters, which browsers drop or strip.
+    f"https://evil.example\t\\@{SL}/?{INNER}",
+    f"https://{SL}/?{INNER}\n",
+    f" https://{SL}/?{INNER}",
+    f"https://{SL}\x00/?{INNER}",
+    f"https://{SL}/?{INNER} ",
+    # Percent-encoded or odd characters in the host.
+    f"https://evil.example%2F.{SL}/?{INNER}",
+    f"https://evil.example%2f@{SL}/?{INNER}",
+    f"https://evil_example.{SL}/?{INNER}",
+    # An invalid port, or two url parameters to choose from.
+    f"https://{SL}:99999/?{INNER}",
+    f"https://{SL}/?{INNER}&url=https%3A%2F%2Fevil.example",
+])
+def test_unwrap_leaves_ambiguous_urls_alone(url):
+    assert unwrap(url) == url
+
+
+def test_extract_links_does_not_unwrap_a_backslash_lookalike():
+    fake = f"https://evil.example\\@{SL}/?{INNER}"
+    links = extract_links(f'<a href="{fake}">Granska</a> <a href="https://{SL}/?{INNER}">OK</a>')
+    assert [l["target"] for l in links] == [fake, "https://good.example/"]
 
 
 def test_extract_links_tells_the_two_har_links_apart():
