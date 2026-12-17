@@ -803,7 +803,7 @@ async def read_email(
     Returns:
         JSON object with full email details (entry_id, subject, sender,
         sender_name, received_time, unread, to, cc, body, attachment info,
-        partially_downloaded).
+        partially_downloaded, categories, flag, due_date).
     """
     if entry_id:
         try:
@@ -857,11 +857,26 @@ async def read_email(
     try
         set mpartial to is partially downloaded of m
     end try
+    set mcats to ""
+    try
+        repeat with c in (category of m)
+            set cRec to contents of c
+            set mcats to mcats & (name of cRec) & ";"
+        end repeat
+    end try
+    set mflag to ""
+    try
+        set mflag to (todo flag of m) as text
+    end try
+    set mdue to ""
+    try
+        set mdue to (due date of m) {ISO}
+    end try
     set mbody to ""
     try
         set mbody to plain text content of m
     end try
-    return (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{DELIM}" & mto & "{DELIM}" & mcc & "{DELIM}" & (mpartial as text) & "{DELIM}" & mbody
+    return (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{DELIM}" & mto & "{DELIM}" & mcc & "{DELIM}" & (mpartial as text) & "{DELIM}" & mcats & "{DELIM}" & mflag & "{DELIM}" & mdue & "{DELIM}" & mbody
 end tell'''
 
     try:
@@ -869,13 +884,13 @@ end tell'''
         if raw == "NOT_FOUND":
             return _error(f"No email found matching '{subject_search}'")
 
-        parts = raw.split(DELIM, 10)
-        if len(parts) < 11:
+        parts = raw.split(DELIM, 13)
+        if len(parts) < 14:
             return _error("Failed to parse email data")
 
         att_count = int(parts[6].strip()) if parts[6].strip().isdigit() else 0
         partial = parts[9].strip().lower() == "true"
-        body = _clean(parts[10])
+        body = _clean(parts[13])
         if partial and not body.strip():
             body = ("[Only the headers of this message have been downloaded "
                     "so far. Open it in Outlook, or wait for Outlook to finish "
@@ -892,6 +907,9 @@ end tell'''
             "to": parts[7].strip(),
             "cc": parts[8].strip(),
             "partially_downloaded": partial,
+            "categories": [c for c in parts[10].split(";") if c.strip()],
+            "flag": parts[11].strip() or "not flagged",
+            "due_date": _clean(parts[12]) or None,
             "body": _truncate(body),
         }
         return json.dumps(result, indent=2, default=str)
@@ -2711,6 +2729,847 @@ end tell'''
         }, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error reading links: {e}"
+
+
+# =====================================================================
+# ORGANIZE TOOLS: categories, flags, importance, folders, contacts,
+# notes, sync
+# =====================================================================
+
+_ITEM_KINDS = {"email": "message", "event": "calendar event", "task": "task"}
+
+
+def _item_ref(item_type: str, eid: int) -> str:
+    kind = _ITEM_KINDS.get(item_type.lower().strip())
+    if not kind:
+        raise ValueError("item_type must be 'email', 'event' or 'task'")
+    return f"{kind} id {eid}"
+
+
+def _ids(entry_ids) -> list[int]:
+    """Validate a list (or comma/semicolon-separated text) of entry IDs."""
+    if isinstance(entry_ids, str):
+        entry_ids = [x for x in re.split(r"[,;\s]+", entry_ids) if x]
+    ids = [validate_id(x) for x in entry_ids]
+    if not ids:
+        raise ValueError("No entry_ids given")
+    if len(ids) > 200:
+        raise ValueError("At most 200 entry_ids per call")
+    return ids
+
+
+def _names(text: str) -> list[str]:
+    return [n.strip() for n in re.split(r"[;,]", text) if n.strip()]
+
+
+def _as_list(names: list[str]) -> str:
+    return "{" + ", ".join(f'"{escape(n)}"' for n in names) + "}"
+
+
+def _category_lines(item: str, names: list[str], mode: str) -> str:
+    """AppleScript that sets the categories of `item` and leaves their names
+    in `finalNames`.
+
+    Categories are read in two steps (record access in one expression fails
+    on Outlook 16.x), and the new list is built by name: add keeps the
+    current categories, remove drops the named ones, replace sets exactly
+    the named ones. A name that is not an Outlook category is an error, so
+    nothing is set from a typo.
+    """
+    if mode not in ("add", "remove", "replace"):
+        raise ValueError("mode must be 'add', 'remove' or 'replace'")
+    wanted = _as_list(names)
+    if mode == "replace":
+        build = f"set finalNames to {wanted}"
+    elif mode == "add":
+        build = f'''set finalNames to curNames
+        repeat with w in {wanted}
+            if finalNames does not contain (w as text) then set end of finalNames to (w as text)
+        end repeat'''
+    else:
+        build = f'''set finalNames to {{}}
+        repeat with n in curNames
+            if {wanted} does not contain (n as text) then set end of finalNames to (n as text)
+        end repeat'''
+    return f'''        set curNames to {{}}
+        repeat with c in (category of {item})
+            set cRec to contents of c
+            set end of curNames to (name of cRec)
+        end repeat
+        {build}
+        set catRefs to {{}}
+        repeat with n in finalNames
+            set matches to (every category whose name is (n as text))
+            if (count of matches) is 0 then error "Category not found: " & (n as text) & " (create it with create_category)"
+            set end of catRefs to item 1 of matches
+        end repeat
+        set category of {item} to catRefs'''
+
+
+def _rgb(color: str) -> str:
+    """'#RRGGBB' to Outlook's 16-bit {r, g, b}."""
+    m = re.fullmatch(r"#?([0-9a-fA-F]{6})", color.strip())
+    if not m:
+        raise ValueError("color must be a hex value like #3A7BD5")
+    v = m.group(1)
+    r, g, b = (int(v[i:i + 2], 16) * 257 for i in (0, 2, 4))
+    return f"{{{r}, {g}, {b}}}"
+
+
+def _hex(r: str, g: str, b: str) -> str:
+    try:
+        return "#" + "".join(f"{int(int(x) / 257):02X}" for x in (r, g, b))
+    except ValueError:
+        return ""
+
+
+# ---------------------------------------------------------------------
+# Categories
+# ---------------------------------------------------------------------
+
+@mcp.tool()
+async def list_categories() -> str:
+    """List the Outlook categories (color labels) the user can assign.
+
+    Returns:
+        JSON array of {id, name, color} with color as #RRGGBB. Several
+        accounts can have a category with the same name.
+    """
+    script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with c in categories
+        set cRec to contents of c
+        set cid to ""
+        try
+            set cid to (id of cRec) as text
+        end try
+        set cname to name of cRec
+        set rgbText to "{DELIM}{DELIM}"
+        try
+            set col to color of cRec
+            set rgbText to ((item 1 of col) as text) & "{DELIM}" & ((item 2 of col) as text) & "{DELIM}" & ((item 3 of col) as text)
+        end try
+        set output to output & cid & "{DELIM}" & cname & "{DELIM}" & rgbText & "{RECORD_DELIM}"
+    end repeat
+    return output
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        results = []
+        for record in (raw or "").split(RECORD_DELIM):
+            parts = record.split(DELIM)
+            if record.strip() and len(parts) >= 5:
+                results.append({"id": parts[0].strip(), "name": parts[1].strip(),
+                                "color": _hex(parts[2], parts[3], parts[4])})
+        return json.dumps(results, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error listing categories: {e}"
+
+
+@mcp.tool()
+async def set_categories(
+    entry_id: str,
+    categories: str,
+    mode: str = "add",
+    item_type: str = "email",
+) -> str:
+    """Add, remove or replace the categories of an email, event or task.
+
+    Args:
+        entry_id: The numeric ID of the item.
+        categories: Category names, separated by semicolons. They must
+            exist (see list_categories; create_category makes new ones).
+            With mode="replace", an empty string clears all categories.
+        mode: "add" (default) keeps existing categories, "remove" removes
+            the named ones, "replace" sets exactly the named ones.
+        item_type: "email" (default), "event" or "task".
+
+    Returns:
+        JSON with the item's categories after the change.
+    """
+    try:
+        eid = validate_id(entry_id)
+        ref = _item_ref(item_type, eid)
+        names = _names(categories)
+        if not names and mode != "replace":
+            raise ValueError("Give at least one category name")
+        lines = _category_lines("targetItem", names, mode)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set targetItem to {ref}
+{lines}
+    set AppleScript's text item delimiters to "{DELIM}"
+    set out to finalNames as text
+    set AppleScript's text item delimiters to ""
+    return out
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        return json.dumps({"status": "updated", "entry_id": str(eid), "item_type": item_type,
+                           "categories": [n for n in raw.split(DELIM) if n.strip()]},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error setting categories: {e}"
+
+
+@mcp.tool()
+async def create_category(name: str, color: str = "") -> str:
+    """Create a new Outlook category.
+
+    Args:
+        name: The category name. Must not exist yet.
+        color: Optional. Color as #RRGGBB, e.g. "#3A7BD5".
+
+    Returns:
+        JSON with the new category's id and name.
+    """
+    if not name.strip():
+        return _error("name must not be empty")
+    try:
+        props = f'name:"{escape(name.strip())}"'
+        if color:
+            props += f", color:{_rgb(color)}"
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    if (count of (every category whose name is "{escape(name.strip())}")) > 0 then return "EXISTS"
+    set newCat to make new category with properties {{{props}}}
+    set cid to ""
+    try
+        set cid to (id of newCat) as text
+    end try
+    return cid
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        if raw.strip() == "EXISTS":
+            return _error(f"Category '{name.strip()}' already exists")
+        return json.dumps({"status": "created", "id": raw.strip(), "name": name.strip()},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error creating category: {e}"
+
+
+# ---------------------------------------------------------------------
+# Flags and importance
+# ---------------------------------------------------------------------
+
+_FLAG_STATES = {"flag": "not completed", "complete": "completed", "clear": "not flagged"}
+
+
+def _flag_lines(item: str, action: str, due_date: str, start_date: str,
+                reminder: str) -> tuple[str, str]:
+    """(prelude, lines) that set the follow-up flag of `item`."""
+    if action not in _FLAG_STATES:
+        raise ValueError("action must be 'flag', 'complete' or 'clear'")
+    prelude, lines = "", f"        set todo flag of {item} to {_FLAG_STATES[action]}\n"
+    if action == "flag":
+        for value, var, prop, what in ((due_date, "flagDue", "due date", "due_date"),
+                                       (start_date, "flagStart", "start date", "start_date"),
+                                       (reminder, "flagReminder", "reminder date time", "reminder")):
+            if value:
+                prelude += date_component_lines(var, parse_iso(value, what)) + "\n"
+                lines += f"        set {prop} of {item} to {var}\n"
+    return prelude, lines
+
+
+@mcp.tool()
+async def flag_email(
+    entry_id: str,
+    action: str = "flag",
+    due_date: str = "",
+    start_date: str = "",
+    reminder: str = "",
+) -> str:
+    """Flag an email for follow-up, mark the flag complete, or clear it.
+
+    Args:
+        entry_id: The numeric ID of the email.
+        action: "flag" (default), "complete" or "clear".
+        due_date: Optional, with "flag". Due date in ISO 8601.
+        start_date: Optional, with "flag". Start date in ISO 8601.
+        reminder: Optional, with "flag". Reminder date and time in ISO 8601,
+            e.g. "2026-12-18 09:00".
+
+    Returns:
+        JSON with the flag state and due date after the change.
+    """
+    try:
+        eid = validate_id(entry_id)
+        prelude, lines = _flag_lines("m", action.lower().strip(), due_date, start_date, reminder)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''{prelude}tell application "Microsoft Outlook"
+    set m to message id {eid}
+{lines}    set mdue to ""
+    try
+        set mdue to (due date of m) {ISO}
+    end try
+    return (subject of m) & "{DELIM}" & ((todo flag of m) as text) & "{DELIM}" & mdue
+end tell'''
+    try:
+        subject, flag, due = (await bridge.run(script)).split(DELIM)[:3]
+        return json.dumps({"status": "updated", "entry_id": str(eid), "subject": subject,
+                           "flag": flag.strip(), "due_date": _clean(due) or None},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error flagging email: {e}"
+
+
+@mcp.tool()
+async def list_flagged(
+    folder: str = "inbox",
+    count: int = 20,
+    include_completed: bool = False,
+) -> str:
+    """List emails flagged for follow-up, with their due dates.
+
+    Args:
+        folder: Folder to look in. Default "inbox". Same names as list_emails.
+        count: Maximum number of emails. Default 20, max 500.
+        include_completed: Also list flags marked complete. Default false.
+
+    Returns:
+        JSON array of email summaries with flag and due_date, newest first.
+    """
+    condition = ("(todo flag = not completed or todo flag = completed)" if include_completed
+                 else "todo flag = not completed")
+    try:
+        results = await _query_messages(folder, count, [condition], "", "")
+        if not results:
+            return json.dumps([])
+        ids = ", ".join(str(validate_id(r["entry_id"])) for r in results)
+        script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with midRef in {{{ids}}}
+        set mid to contents of midRef
+        set m to message id mid
+        set mdue to ""
+        try
+            set mdue to (due date of m) {ISO}
+        end try
+        set output to output & (mid as text) & "{DELIM}" & ((todo flag of m) as text) & "{DELIM}" & mdue & "{RECORD_DELIM}"
+    end repeat
+    return output
+end tell'''
+        extra = {}
+        for record in (await bridge.run(script)).split(RECORD_DELIM):
+            parts = record.split(DELIM)
+            if len(parts) >= 3:
+                extra[parts[0].strip()] = (parts[1].strip(), _clean(parts[2]) or None)
+        for r in results:
+            r["flag"], r["due_date"] = extra.get(r["entry_id"], ("", None))
+        return json.dumps(results, indent=2, default=str, ensure_ascii=False)
+    except Exception as e:
+        return f"Error listing flagged emails: {e}"
+
+
+_IMPORTANCE = {"high": "priority high", "normal": "priority normal", "low": "priority low"}
+
+
+@mcp.tool()
+async def set_importance(entry_id: str, importance: str) -> str:
+    """Set the importance (priority) of an email.
+
+    Args:
+        entry_id: The numeric ID of the email.
+        importance: "high", "normal" or "low".
+
+    Returns:
+        Confirmation with the email subject.
+    """
+    key = importance.lower().strip()
+    if key not in _IMPORTANCE:
+        return _error("importance must be 'high', 'normal' or 'low'")
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {eid}
+    set priority of m to {_IMPORTANCE[key]}
+    return subject of m
+end tell'''
+    try:
+        subject = await bridge.run(script)
+        return f"Importance set to {key}: '{subject}'"
+    except Exception as e:
+        return f"Error setting importance: {e}"
+
+
+# ---------------------------------------------------------------------
+# Folders
+# ---------------------------------------------------------------------
+
+def _is_builtin_folder(folder: str) -> bool:
+    from outlook_desktop_mcp.utils.applescript_helpers import ARCHIVE_ALIASES, FOLDER_MAP
+    key = folder.lower().strip().strip("/")
+    return key in FOLDER_MAP or key in ARCHIVE_ALIASES
+
+
+@mcp.tool()
+async def create_folder(name: str, parent: str = "inbox") -> str:
+    """Create a mail folder.
+
+    Args:
+        name: The new folder's name.
+        parent: The folder to create it in. Default "inbox". Same names and
+            "Parent/Child" paths as list_emails. Use "top" for the top level
+            of the Exchange mailbox.
+
+    Returns:
+        JSON with the new folder's id, name and parent.
+    """
+    if not name.strip() or "/" in name:
+        return _error("name must not be empty or contain '/'")
+    if parent.lower().strip() == "top":
+        parent_lines = (exchange_account_lines("acct", "")
+                        + "\n    set parentRef to root folder of acct")
+    else:
+        parent_lines = folder_lines("parentRef", parent)
+    script = f'''tell application "Microsoft Outlook"
+    {parent_lines}
+    set newFolder to make new mail folder at parentRef with properties {{name:"{escape(name.strip())}"}}
+    return (id of newFolder) as text
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        return json.dumps({"status": "created", "id": raw.strip(), "name": name.strip(),
+                           "parent": parent}, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error creating folder: {e}"
+
+
+@mcp.tool()
+async def rename_folder(folder: str, new_name: str) -> str:
+    """Rename a mail folder.
+
+    Args:
+        folder: The folder to rename (name or "Parent/Child" path). Built-in
+            folders (Inbox, Sent, Drafts...) cannot be renamed.
+        new_name: The new name.
+
+    Returns:
+        Confirmation, or an error.
+    """
+    if _is_builtin_folder(folder):
+        return _error("Built-in folders cannot be renamed")
+    if not new_name.strip() or "/" in new_name:
+        return _error("new_name must not be empty or contain '/'")
+    script = f'''tell application "Microsoft Outlook"
+    {folder_lines("f", folder)}
+    set name of f to "{escape(new_name.strip())}"
+    return name of f
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        return f"Folder '{folder}' renamed to '{raw.strip()}'"
+    except Exception as e:
+        return f"Error renaming folder: {e}"
+
+
+@mcp.tool()
+async def delete_folder(folder: str) -> str:
+    """Delete a mail folder: it and its messages move to Deleted Items.
+
+    Built-in folders cannot be deleted. Confirm with the user first when the
+    folder holds messages.
+
+    Args:
+        folder: The folder to delete (name or "Parent/Child" path).
+
+    Returns:
+        Confirmation with how many messages it held, or an error.
+    """
+    if _is_builtin_folder(folder):
+        return _error("Built-in folders cannot be deleted")
+    script = f'''tell application "Microsoft Outlook"
+    {folder_lines("f", folder)}
+    set n to count of messages of f
+    set fname to name of f
+    delete f
+    return fname & "{DELIM}" & (n as text)
+end tell'''
+    try:
+        name, _, n = (await bridge.run(script)).partition(DELIM)
+        return f"Folder '{name}' moved to Deleted Items with {n.strip()} message(s)"
+    except Exception as e:
+        return f"Error deleting folder: {e}"
+
+
+# ---------------------------------------------------------------------
+# Email actions: delete, junk, several at once
+# ---------------------------------------------------------------------
+
+@mcp.tool()
+async def delete_email(entry_id: str) -> str:
+    """Delete an email: it moves to Deleted Items (not permanently deleted).
+
+    Args:
+        entry_id: The numeric ID of the email.
+
+    Returns:
+        Confirmation with the subject.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {eid}
+    set msubject to subject of m
+    delete m
+    return msubject
+end tell'''
+    try:
+        return f"Moved to Deleted Items: '{await bridge.run(script)}'"
+    except Exception as e:
+        return f"Error deleting email: {e}"
+
+
+@mcp.tool()
+async def mark_as_junk(entry_id: str) -> str:
+    """Move an email to the Junk Email folder.
+
+    Args:
+        entry_id: The numeric ID of the email.
+
+    Returns:
+        Confirmation with the subject.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {eid}
+    set msubject to subject of m
+    move m to junk mail
+    return msubject
+end tell'''
+    try:
+        return f"Moved to Junk Email: '{await bridge.run(script)}'"
+    except Exception as e:
+        return f"Error marking as junk: {e}"
+
+
+_BULK_ACTIONS = ("mark_read", "mark_unread", "move", "delete", "junk", "flag",
+                 "complete_flag", "clear_flag", "add_category", "remove_category",
+                 "set_importance")
+
+
+@mcp.tool()
+async def bulk_update_emails(entry_ids: list[str], action: str, value: str = "") -> str:
+    """Do one action on several emails at once (up to 200).
+
+    Each email is handled on its own: one that fails does not stop the
+    rest, and the result lists which succeeded and which failed.
+
+    Args:
+        entry_ids: The numeric IDs of the emails.
+        action: One of mark_read, mark_unread, move (value = target folder),
+            delete (to Deleted Items), junk, flag (value = optional ISO due
+            date), complete_flag, clear_flag, add_category, remove_category
+            (value = category names separated by semicolons), set_importance
+            (value = high, normal or low).
+        value: The argument the action needs, see above.
+
+    Returns:
+        JSON with action, succeeded (IDs) and failed ({entry_id, error}).
+        Moved emails get new IDs.
+    """
+    action = action.lower().strip()
+    if action not in _BULK_ACTIONS:
+        return _error(f"action must be one of: {', '.join(_BULK_ACTIONS)}")
+    try:
+        ids = _ids(entry_ids)
+        prelude, setup = "", ""
+        if action == "mark_read":
+            body = "        set is read of m to true"
+        elif action == "mark_unread":
+            body = "        set is read of m to false"
+        elif action == "move":
+            if not value.strip():
+                raise ValueError("move needs value = the target folder")
+            setup = folder_lines("destRef", value)
+            body = "        move m to destRef"
+        elif action == "delete":
+            body = "        delete m"
+        elif action == "junk":
+            body = "        move m to junk mail"
+        elif action in ("flag", "complete_flag", "clear_flag"):
+            kind = {"flag": "flag", "complete_flag": "complete", "clear_flag": "clear"}[action]
+            prelude, body = _flag_lines("m", kind, value if action == "flag" else "", "", "")
+            body = body.rstrip("\n")
+        elif action in ("add_category", "remove_category"):
+            names = _names(value)
+            if not names:
+                raise ValueError(f"{action} needs value = category names")
+            body = _category_lines("m", names, "add" if action == "add_category" else "remove")
+        else:  # set_importance
+            key = value.lower().strip()
+            if key not in _IMPORTANCE:
+                raise ValueError("set_importance needs value = high, normal or low")
+            body = f"        set priority of m to {_IMPORTANCE[key]}"
+    except ValueError as e:
+        return _error(str(e))
+
+    id_list = ", ".join(str(i) for i in ids)
+    script = f'''{prelude}tell application "Microsoft Outlook"
+    {setup}
+    set okIds to ""
+    set failText to ""
+    repeat with midRef in {{{id_list}}}
+        set mid to contents of midRef
+        try
+            set m to message id mid
+{body}
+            set okIds to okIds & (mid as text) & "{DELIM}"
+        on error errMsg
+            set failText to failText & (mid as text) & "{DELIM}" & errMsg & "{RECORD_DELIM}"
+        end try
+    end repeat
+    return okIds & "{SECTION_DELIM}" & failText
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        ok_part, _, failed_part = raw.partition(SECTION_DELIM)
+        failed = []
+        for record in failed_part.split(RECORD_DELIM):
+            mid, _, err = record.partition(DELIM)
+            if mid.strip():
+                failed.append({"entry_id": mid.strip(), "error": err.strip()})
+        return json.dumps({"action": action,
+                           "succeeded": [x for x in ok_part.split(DELIM) if x.strip()],
+                           "failed": failed}, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error in bulk update: {e}"
+
+
+# ---------------------------------------------------------------------
+# Contacts, notes, sync
+# ---------------------------------------------------------------------
+
+@mcp.tool()
+async def search_contacts(query: str, count: int = 10) -> str:
+    """Search the user's Outlook contacts by name, company or email address.
+
+    For people in the organization who are not saved as contacts, use
+    resolve_names (the Exchange directory) instead.
+
+    Args:
+        query: Text to find in the name, company or an email address.
+        count: Maximum results. Default 10, max 100.
+
+    Returns:
+        JSON array of {entry_id, name, company, job_title, emails, mobile,
+        business_phone}.
+    """
+    if not query.strip():
+        return _error("query must not be empty")
+    count = _count(count, maximum=100)
+    q = escape(query.strip())
+    script = f'''tell application "Microsoft Outlook"
+    set found to (every contact whose display name contains "{q}" or company contains "{q}")
+    if (count of found) is 0 then
+        -- Email addresses cannot be searched in a whose clause: scan them.
+        set found to {{}}
+        repeat with c in contacts
+            set cRef to contents of c
+            try
+                repeat with e in (email addresses of cRef)
+                    set eRec to contents of e
+                    if (address of eRec) contains "{q}" then
+                        set end of found to cRef
+                        exit repeat
+                    end if
+                end repeat
+            end try
+            if (count of found) ≥ {count} then exit repeat
+        end repeat
+    end if
+    set output to ""
+    set n to 0
+    repeat with c in found
+        set n to n + 1
+        if n > {count} then exit repeat
+        set cRef to contents of c
+        set emailsText to ""
+        try
+            repeat with e in (email addresses of cRef)
+                set eRec to contents of e
+                set emailsText to emailsText & (address of eRec) & ";"
+            end repeat
+        end try
+        set vals to {{"", "", "", "", ""}}
+        try
+            set item 1 of vals to display name of cRef
+        end try
+        try
+            set item 2 of vals to company of cRef
+        end try
+        try
+            set item 3 of vals to job title of cRef
+        end try
+        try
+            set item 4 of vals to mobile number of cRef
+        end try
+        try
+            set item 5 of vals to business phone number of cRef
+        end try
+        set output to output & ((id of cRef) as text) & "{DELIM}" & (item 1 of vals) & "{DELIM}" & (item 2 of vals) & "{DELIM}" & (item 3 of vals) & "{DELIM}" & emailsText & "{DELIM}" & (item 4 of vals) & "{DELIM}" & (item 5 of vals) & "{RECORD_DELIM}"
+    end repeat
+    return output
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        results = []
+        for record in (raw or "").split(RECORD_DELIM):
+            p = record.split(DELIM)
+            if record.strip() and len(p) >= 7:
+                results.append({
+                    "entry_id": p[0].strip(), "name": _clean(p[1]), "company": _clean(p[2]),
+                    "job_title": _clean(p[3]),
+                    "emails": [x for x in (_clean(e) for e in p[4].split(";")) if x],
+                    "mobile": _clean(p[5]), "business_phone": _clean(p[6]),
+                })
+        return json.dumps(results, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error searching contacts: {e}"
+
+
+@mcp.tool()
+async def list_notes(query: str = "", count: int = 20) -> str:
+    """List Outlook notes, newest first, with a short preview.
+
+    Args:
+        query: Optional. Only notes whose title contains this text.
+        count: Maximum results. Default 20, max 200.
+
+    Returns:
+        JSON array of {entry_id, title, modified, preview}.
+    """
+    count = _count(count, default=20, maximum=200)
+    spec = f'(every note whose name contains "{escape(query)}")' if query.strip() else "notes"
+    script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with nt in {spec}
+        set nRef to contents of nt
+        set ntext to ""
+        try
+            set ntext to plain text content of nRef
+        end try
+        if (length of ntext) > 200 then set ntext to text 1 thru 200 of ntext
+        set output to output & ((id of nRef) as text) & "{DELIM}" & (name of nRef) & "{DELIM}" & ((modification date of nRef) {ISO}) & "{DELIM}" & ntext & "{RECORD_DELIM}"
+    end repeat
+    return output
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        results = []
+        for record in (raw or "").split(RECORD_DELIM):
+            p = record.split(DELIM, 3)
+            if record.strip() and len(p) >= 4:
+                results.append({"entry_id": p[0].strip(), "title": _clean(p[1]),
+                                "modified": p[2].strip(), "preview": " ".join(p[3].split())})
+        results.sort(key=lambda r: r["modified"], reverse=True)
+        return json.dumps(results[:count], indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error listing notes: {e}"
+
+
+@mcp.tool()
+async def get_note(entry_id: str) -> str:
+    """Read the full text of an Outlook note.
+
+    Args:
+        entry_id: The numeric ID of the note (from list_notes).
+
+    Returns:
+        JSON with entry_id, title, modified and body.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set nRef to note id {eid}
+    set ntext to ""
+    try
+        set ntext to plain text content of nRef
+    end try
+    return (name of nRef) & "{DELIM}" & ((modification date of nRef) {ISO}) & "{DELIM}" & ntext
+end tell'''
+    try:
+        title, modified, body = (await bridge.run(script)).split(DELIM, 2)
+        return json.dumps({"entry_id": str(eid), "title": _clean(title), "modified": modified.strip(),
+                           "body": _truncate(_clean(body))}, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error reading note: {e}"
+
+
+@mcp.tool()
+async def create_note(title: str, body: str = "") -> str:
+    """Create an Outlook note.
+
+    Args:
+        title: The note's title.
+        body: Optional. The note text.
+
+    Returns:
+        JSON with the new note's entry_id and title.
+    """
+    if not title.strip():
+        return _error("title must not be empty")
+    props = f'name:"{escape(title.strip())}"'
+    if body:
+        props += f', content:"{escape(text_to_html(body))}"'
+    script = f'''tell application "Microsoft Outlook"
+    set newNote to make new note with properties {{{props}}}
+    return (id of newNote) as text
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        return json.dumps({"status": "created", "entry_id": raw.strip(), "title": title.strip()},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error creating note: {e}"
+
+
+@mcp.tool()
+async def sync_mail(account: str = "") -> str:
+    """Ask Outlook to synchronize now (send and receive).
+
+    Useful when a message that should have arrived is not listed yet, or
+    right after sending. Outlook syncs in the background; this only asks it
+    to start now.
+
+    Args:
+        account: Optional. Email of the Exchange account. Default: all
+            Exchange accounts.
+
+    Returns:
+        Confirmation with how many accounts were asked to sync.
+    """
+    if account.strip():
+        body = (exchange_account_lines("acct", account)
+                + "\n    sync acct\n    return \"1\"")
+    else:
+        body = '''set n to 0
+    repeat with a in exchange accounts
+        sync (contents of a)
+        set n to n + 1
+    end repeat
+    return n as text'''
+    script = f'''tell application "Microsoft Outlook"
+    {body}
+end tell'''
+    try:
+        n = (await bridge.run(script)).strip()
+        return f"Sync started for {n} account(s)"
+    except Exception as e:
+        return f"Error starting sync: {e}"
 
 
 # =====================================================================

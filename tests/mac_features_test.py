@@ -136,11 +136,14 @@ def test_search_emails_body_option(fake):
 
 def test_read_email_flags_partial_download(fake):
     raw = DELIM.join(["9", "S", "a@b.se", "A", "2026-12-11T10:00:00", "false", "0",
-                      "to@b.se; ", "", "true", ""])
+                      "to@b.se; ", "", "true", "Ultraljud;Lab;", "not completed",
+                      "2026-12-19T00:00:00", ""])
     fake(raw)
     result = json.loads(run(server_mac.read_email(entry_id="9")))
     assert result["partially_downloaded"] is True
     assert "Only the headers" in result["body"]
+    assert result["categories"] == ["Ultraljud", "Lab"]
+    assert result["flag"] == "not completed" and result["due_date"] == "2026-12-19T00:00:00"
 
 
 def test_reply_uses_valid_syntax_and_draft_mode(fake):

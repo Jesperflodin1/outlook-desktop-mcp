@@ -39,7 +39,7 @@ When the server starts, it checks which operating system it is running on and ta
               │  server.py     │    │  server_mac.py   │
               │  COM Bridge    │    │  AppleScript     │
               │  (29 tools)    │    │  Bridge          │
-              │                │    │  (33 tools)      │
+              │                │    │  (50 tools)      │
               └───────┬────────┘    └────────┬─────────┘
                       |                      |
               OUTLOOK.EXE via         Microsoft Outlook
@@ -126,6 +126,12 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 | `mark_as_unread` | yes | yes | Mark a specific email as unread |
 | `move_email` | yes | yes | Move an email to Archive, Trash, or any folder |
 | `list_folders` | yes | yes | Browse the folder hierarchy with item counts |
+| `delete_email` | — | yes | Move an email to Deleted Items |
+| `mark_as_junk` | — | yes | Move an email to Junk Email |
+| `bulk_update_emails` | — | yes | One action on up to 200 emails: read/unread, move, delete, junk, flag, categories, importance |
+| `create_folder` | — | yes | Create a mail folder (in any folder, or at the top of the mailbox) |
+| `rename_folder` | — | yes | Rename a mail folder (built-in folders are protected) |
+| `delete_folder` | — | yes | Move a mail folder to Deleted Items (built-in folders are protected) |
 
 On macOS, folder arguments accept the English keywords (`inbox`, `sent`,
 `drafts`, `trash`, `junk`, `outbox`, `archive`), the Swedish, Norwegian,
@@ -164,6 +170,27 @@ names, and `Parent/Child` paths as `list_folders` reports them.
 | `list_attachments` | yes | yes | List all attachments on an email or calendar event |
 | `save_attachment` | yes | yes | Save an attachment to a local directory (safe file name, never overwrites) |
 
+### Categories, Flags and Importance
+
+| Tool | Windows | macOS | Description |
+|------|:-------:|:-----:|-------------|
+| `list_categories` | yes | yes | List categories (macOS: with #RRGGBB colors) |
+| `set_category` / `set_categories` | yes | yes | Set categories; macOS `set_categories` adds, removes or replaces them on emails, events and tasks |
+| `create_category` | — | yes | Create a category with an optional color |
+| `flag_email` | — | yes | Flag for follow-up with due date, start date and reminder; complete or clear the flag |
+| `list_flagged` | — | yes | Flagged emails with due dates |
+| `set_importance` | — | yes | High, normal or low importance |
+
+`read_email` on macOS also returns the email's categories, flag and due date.
+
+### Contacts, Notes and Sync (macOS)
+
+| Tool | Windows | macOS | Description |
+|------|:-------:|:-----:|-------------|
+| `search_contacts` | — | yes | Search saved contacts by name, company or email address |
+| `list_notes` / `get_note` / `create_note` | — | yes | Outlook notes |
+| `sync_mail` | — | yes | Ask Outlook to send and receive now |
+
 ### Out of Office and Directory
 
 | Tool | Windows | macOS | Description |
@@ -172,18 +199,16 @@ names, and `Parent/Child` paths as `list_folders` reports them.
 | `set_out_of_office` | — | yes | Turn auto-replies on (optionally scheduled) or off |
 | `resolve_names` | — | yes | Look up people in the Exchange directory (GAL) by name |
 
-### Categories and Rules (Windows only)
+### Rules (Windows only)
 
-These tools rely on COM-specific APIs (MAPI property accessors, the Rules object model, and the Categories collection) that Outlook for Mac does not expose through AppleScript.
+Outlook for Mac's AppleScript dictionary has no mail rules, so these exist only on Windows.
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
-| `list_categories` | yes | — | List all available color categories in Outlook |
-| `set_category` | yes | — | Set or clear categories on any email, event, or task |
 | `list_rules` | yes | — | List all mail rules with enabled/disabled status |
 | `toggle_rule` | yes | — | Enable or disable a mail rule by name |
 
-**Total: 29 tools on Windows, 33 tools on macOS.**
+**Total: 29 tools on Windows, 50 tools on macOS.**
 
 On macOS all dates and times are returned as local ISO 8601
 (`2026-12-16T07:45:00`), and every `entry_id` must be a plain number:
@@ -323,7 +348,7 @@ outlook-desktop-mcp/
   src/outlook_desktop_mcp/
     entrypoint.py            # Platform detection → routes to correct server
     server.py                # Windows MCP server (29 tools, COM automation)
-    server_mac.py            # macOS MCP server (33 tools, AppleScript)
+    server_mac.py            # macOS MCP server (50 tools, AppleScript)
     com_bridge.py            # Async-to-COM threading bridge (Windows)
     applescript_bridge.py    # Async osascript execution (macOS)
     tools/
