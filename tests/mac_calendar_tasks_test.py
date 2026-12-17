@@ -256,3 +256,37 @@ def test_email_reminders_are_filtered_by_time_before_any_cap(fake, monkeypatch):
     assert "mremDate ≥ remFrom and mremDate ≤ remUntil" in batches[0]
     assert [(r["type"], r["entry_id"]) for r in result["reminders"]] == [("email", "7")]
     assert "Only the 300 most recently received" in result["note"]
+
+
+def test_reminder_lookup_asks_outlook_only_for_events_with_reminders():
+    start = datetime(2026, 12, 18, 9, 0)
+    fast, legacy = server_mac._event_scripts(start, start + timedelta(days=7), 1500, reminders_only=True)
+    assert "is recurring is false and has reminder is true)" in fast
+    assert "is recurring is true and start time ≤ rangeEnd and has reminder is true)" in fast
+    # Every modified occurrence is still listed, so none is replaced by its series.
+    assert "(every calendar event whose is occurrence is true)" in fast
+    assert "(calendar events whose has reminder is true)" in legacy
+    plain, plain_legacy = server_mac._event_scripts(start, start + timedelta(days=7), 1500)
+    assert "has reminder" not in plain and "has reminder" not in plain_legacy
+
+
+@pytest.mark.parametrize("full_above,calls,found,noted", [
+    (timedelta(days=2), 7, 12, False),  # 8 days, 2×4, 4×2 days: these hold 3 each
+    (timedelta(0), 15, 40, True),       # always full: split down to single days
+])
+def test_a_full_calendar_window_is_split(monkeypatch, full_above, calls, found, noted):
+    start = datetime(2026, 12, 18)
+    windows = []
+    monkeypatch.setattr(server_mac, "_EVENT_FETCH", 5)
+
+    async def events(ws, we, count, *args, reminders_only=False, **kw):
+        assert reminders_only and count == 5
+        windows.append((ws, we))
+        n = count if we - ws > full_above else 3
+        return [{"entry_id": f"{ws.isoformat()}-{i}", "start": ws.isoformat()} for i in range(n)]
+    monkeypatch.setattr(server_mac, "_collect_events", events)
+    notes = []
+    result = run(server_mac._events_with_reminders(start, start + timedelta(days=8), notes))
+    assert windows[0] == (start, start + timedelta(days=8))
+    assert len(windows) == calls and len(result) == found
+    assert (notes == ["Some event reminders may be missing: one day has too many events with reminders."]) == noted

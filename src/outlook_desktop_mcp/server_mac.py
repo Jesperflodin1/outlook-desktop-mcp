@@ -1792,7 +1792,8 @@ def _event_dt(value: str) -> datetime | None:
 
 
 def _event_scripts(start: datetime, end: datetime, fetch_cap: int,
-                   subject_query: str = "", calendar: str = "") -> tuple[str, str]:
+                   subject_query: str = "", calendar: str = "",
+                   reminders_only: bool = False) -> tuple[str, str]:
     """Batched script returning three sections, and a simple fallback.
 
     Section 1: single events and modified occurrences starting in range.
@@ -1802,6 +1803,11 @@ def _event_scripts(start: datetime, end: datetime, fetch_cap: int,
                their iCalendar data, expanded in Python.
     """
     subject_cond = f' and subject contains "{escape(subject_query)}"' if subject_query else ""
+    # Only events and series with a reminder. A modified occurrence is an
+    # event of its own with its own reminder, and section 2 still lists every
+    # one, so a computed occurrence it replaces is never listed in its place.
+    if reminders_only:
+        subject_cond += " and has reminder is true"
     cal_setup = calendar_lines("calRef", calendar) if calendar else ""
     of_cal = " of calRef" if calendar else ""
     single_spec = (f"(every calendar event{of_cal} whose start time ≥ rangeStart "
@@ -1926,7 +1932,10 @@ return output'''
     # Fallback for Outlook versions that reject the batched form: the first
     # events in calendar order, filtered in Python. No series expansion.
     events_of = "calendar events of calRef" if calendar else "calendar events"
-    subject_filter = f' whose subject contains "{escape(subject_query)}"' if subject_query else ""
+    legacy_conds = [f'subject contains "{escape(subject_query)}"'] if subject_query else []
+    if reminders_only:
+        legacy_conds.append("has reminder is true")
+    subject_filter = f" whose {' and '.join(legacy_conds)}" if legacy_conds else ""
     legacy = f'''tell application "Microsoft Outlook"
     {cal_setup}
     set evts to ({events_of}{subject_filter})
@@ -1964,9 +1973,11 @@ def _event_summary(parts: list[str]) -> dict:
 
 
 async def _collect_events(start: datetime, end: datetime, count: int,
-                          subject_query: str = "", calendar: str = "") -> list[dict]:
+                          subject_query: str = "", calendar: str = "",
+                          reminders_only: bool = False) -> list[dict]:
     count = _count(count, default=20)
-    fast, legacy = _event_scripts(start, end, max(count * 3, 100), subject_query, calendar)
+    fast, legacy = _event_scripts(start, end, max(count * 3, 100), subject_query, calendar,
+                                  reminders_only)
     raw = await _run_with_fallback(fast, legacy)
     sections = (raw or "").split(SECTION_DELIM)
     singles_raw = sections[0]
@@ -3143,6 +3154,8 @@ async def delete_task(entry_id: str) -> str:
 # earlier than that before their start are looked up in windows of their own.
 _EVENT_LOOKAHEAD_MIN = 7 * 24 * 60
 _MAX_EVENT_WINDOWS = 12
+# Events read per calendar query; a window that fills it is split in halves.
+_EVENT_FETCH = 500
 # Flagged emails with a reminder whose time list_reminders reads, newest
 # first, and how many it reads in one script.
 MAX_EMAIL_REMINDERS = 2000
@@ -3195,6 +3208,25 @@ end tell'''
     return merged
 
 
+async def _events_with_reminders(start: datetime, end: datetime,
+                                 notes: list[str]) -> list[dict]:
+    """Every event with a reminder that starts between start and end
+    (occurrences of recurring series included). A window whose events fill
+    a query is split in halves, down to a day; anything still full then is
+    reported in `notes`, never dropped silently."""
+    found = await _collect_events(start, end, _EVENT_FETCH, reminders_only=True)
+    if len(found) < _EVENT_FETCH:
+        return found
+    if end - start <= timedelta(days=1):
+        note = "Some event reminders may be missing: one day has too many events with reminders."
+        if note not in notes:
+            notes.append(note)
+        return found
+    middle = start + (end - start) / 2
+    return (await _events_with_reminders(start, middle, notes)
+            + await _events_with_reminders(middle, end, notes))
+
+
 @mcp.tool()
 async def list_reminders(days: int = 7) -> str:
     """List the reminders Outlook will show in the coming days, soonest
@@ -3215,7 +3247,7 @@ async def list_reminders(days: int = 7) -> str:
     try:
         events, seen = [], set()
         for start, end in await _event_reminder_windows(now, until, notes):
-            for e in await _collect_events(start, end, 500):
+            for e in await _events_with_reminders(start, end, notes):
                 if (e["entry_id"], e["start"]) not in seen:
                     seen.add((e["entry_id"], e["start"]))
                     events.append(e)
