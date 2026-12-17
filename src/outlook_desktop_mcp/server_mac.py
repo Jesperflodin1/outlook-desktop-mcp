@@ -38,10 +38,12 @@ from outlook_desktop_mcp.utils.applescript_helpers import (
     SECTION_DELIM,
 )
 from outlook_desktop_mcp.utils import outlook_db
+from outlook_desktop_mcp.utils import mail_headers
 from outlook_desktop_mcp.utils.links import extract_links, list_unsubscribe
 from outlook_desktop_mcp.utils.outlook_db import FLAG_COMPLETED, FLAGGED, MessageFilter, Scope
 from outlook_desktop_mcp.utils.recurrence import expand_series
 from datetime import datetime, timedelta
+from pathlib import Path
 
 # --- Logging (all to stderr, stdout is reserved for MCP JSON-RPC) ---
 
@@ -378,8 +380,59 @@ async def _ui_list_messages(bridge_obj, count: int = 10) -> list[dict]:
 # TOOL 1: send_email / save_draft / send_draft
 # =====================================================================
 
+MAX_ATTACHMENTS = 20
+MAX_ATTACHMENT_MB = _env_int("OUTLOOK_MCP_MAX_ATTACHMENT_MB", 25)
+_ATTACHMENT_NOTE = ("Emails with attachments are always saved as drafts. Let the user check "
+                    "the attachments (open_in_outlook shows the draft), then send it with "
+                    "send_draft.")
+
+
+def _attachment_files(paths) -> list[str]:
+    """Check the files to attach and return their real absolute paths.
+
+    Any regular file may be attached, except hidden ones: a path with a
+    component starting with "." (such as ~/.ssh), before or after symlinks
+    are followed, is refused, as is a file over MAX_ATTACHMENT_MB. An email
+    with hidden instructions could otherwise make the model attach secrets.
+    """
+    if not paths:
+        return []
+    if isinstance(paths, str):
+        paths = [p for p in re.split(r"[;\n]", paths) if p.strip()]
+    if len(paths) > MAX_ATTACHMENTS:
+        raise ValueError(f"At most {MAX_ATTACHMENTS} attachments")
+    files = []
+    for raw in paths:
+        given = Path(str(raw).strip()).expanduser()
+        if not given.is_absolute():
+            raise ValueError(f"Attachment path must be absolute: {raw}")
+        try:
+            real = given.resolve(strict=True)
+        except OSError:
+            raise ValueError(f"Attachment not found: {raw}") from None
+        if any(part.startswith(".") for part in (*given.parts[1:], *real.parts[1:])):
+            raise ValueError(f"Hidden files and folders cannot be attached: {raw}")
+        if not real.is_file():
+            raise ValueError(f"Not a regular file: {raw}")
+        if real.stat().st_size > MAX_ATTACHMENT_MB * 1_048_576:
+            raise ValueError(f"Attachment over {MAX_ATTACHMENT_MB} MB "
+                             f"(OUTLOOK_MCP_MAX_ATTACHMENT_MB): {raw}")
+        files.append(str(real))
+    return files
+
+
+def _attachment_lines(var: str, files: list[str]) -> tuple[str, str]:
+    """(prelude, lines) adding `files` to the message in `var`. The file
+    references are made before the tell block, by AppleScript itself."""
+    prelude = "".join(f'set attachFile{i} to POSIX file "{escape(f)}"\n'
+                      for i, f in enumerate(files, 1))
+    lines = "".join(f"    make new attachment at {var} with properties {{file:attachFile{i}}}\n"
+                    for i in range(1, len(files) + 1))
+    return prelude, lines
+
+
 def _new_message_script(to: str, subject: str, body: str, cc: str, bcc: str,
-                        html_body: str, send: bool) -> str:
+                        html_body: str, send: bool, files: list[str] = ()) -> str:
     # Outlook for Mac has no "html content" property: `content` takes HTML
     # and renders it as such, so a plain-text body is converted first.
     content = html_body or (text_to_html(body) if body else "")
@@ -387,10 +440,12 @@ def _new_message_script(to: str, subject: str, body: str, cc: str, bcc: str,
     recipients = (_recipient_lines("newMsg", to, "to recipient")
                   + _recipient_lines("newMsg", cc, "cc recipient")
                   + _recipient_lines("newMsg", bcc, "bcc recipient"))
+    prelude, attach = _attachment_lines("newMsg", list(files))
+    send = send and not files
     finish = "    send newMsg\n    return \"sent\"" if send else "    return (id of newMsg as text)"
-    return f'''tell application "Microsoft Outlook"
+    return f'''{prelude}tell application "Microsoft Outlook"
     set newMsg to make new outgoing message with properties {{subject:"{escape(subject)}", {content_prop}}}
-{recipients}{finish}
+{recipients}{attach}{finish}
 end tell'''
 
 
@@ -402,6 +457,7 @@ async def send_email(
     cc: str = "",
     bcc: str = "",
     html_body: str = "",
+    attachments: list[str] | None = None,
 ) -> str:
     """Send an email using the user's Outlook account.
 
@@ -419,6 +475,10 @@ async def send_email(
         bcc: Optional. BCC recipients, separated by semicolons.
         html_body: Optional. HTML-formatted body. When provided, it is used
             instead of body and Outlook renders the email as HTML.
+        attachments: Optional. Absolute paths of files to attach. Hidden
+            files and folders (such as ~/.ssh) and files over 25 MB are
+            refused. With attachments the email is saved as a draft, not
+            sent: send it with send_draft once the user has checked it.
 
     Returns:
         A confirmation message with subject and recipients, or an error.
@@ -426,7 +486,16 @@ async def send_email(
     if not to.strip():
         return _error("At least one recipient is required")
     try:
-        await bridge.run(_new_message_script(to, subject, body, cc, bcc, html_body, send=True))
+        files = _attachment_files(attachments)
+    except ValueError as e:
+        return _error(str(e))
+    try:
+        raw = await bridge.run(_new_message_script(to, subject, body, cc, bcc, html_body,
+                                                   send=True, files=files))
+        if files:
+            return json.dumps({"status": "draft_saved", "entry_id": raw.strip(), "subject": subject,
+                               "to": to, "attachments": [Path(f).name for f in files],
+                               "note": _ATTACHMENT_NOTE}, indent=2, ensure_ascii=False)
         return f"Email sent: '{subject}' to {to}"
     except Exception as e:
         return f"Error sending email: {e}"
@@ -440,6 +509,7 @@ async def save_draft(
     cc: str = "",
     bcc: str = "",
     html_body: str = "",
+    attachments: list[str] | None = None,
 ) -> str:
     """Save a new email in Outlook's Drafts folder without sending it.
 
@@ -454,14 +524,24 @@ async def save_draft(
         cc: Optional. CC recipients, separated by semicolons.
         bcc: Optional. BCC recipients, separated by semicolons.
         html_body: Optional. HTML body; preferred over body when given.
+        attachments: Optional. Absolute paths of files to attach. Hidden
+            files and folders (such as ~/.ssh) and files over 25 MB are
+            refused.
 
     Returns:
         JSON with status "draft_saved" and the draft's entry_id.
     """
     try:
-        raw = await bridge.run(_new_message_script(to, subject, body, cc, bcc, html_body, send=False))
-        return json.dumps({"status": "draft_saved", "entry_id": raw.strip(),
-                           "subject": subject, "to": to}, indent=2)
+        files = _attachment_files(attachments)
+    except ValueError as e:
+        return _error(str(e))
+    try:
+        raw = await bridge.run(_new_message_script(to, subject, body, cc, bcc, html_body,
+                                                   send=False, files=files))
+        result = {"status": "draft_saved", "entry_id": raw.strip(), "subject": subject, "to": to}
+        if files:
+            result["attachments"] = [Path(f).name for f in files]
+        return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error saving draft: {e}"
 
@@ -1245,6 +1325,7 @@ async def reply_email(
     body: str,
     reply_all: bool = False,
     send: bool = True,
+    attachments: list[str] | None = None,
 ) -> str:
     """Reply to an email in Outlook.
 
@@ -1259,6 +1340,10 @@ async def reply_email(
         reply_all: If true, reply to all recipients (sender + all To/CC).
             If false (default), reply only to the sender.
         send: If true (default), send immediately. If false, save as draft.
+        attachments: Optional. Absolute paths of files to attach. Hidden
+            files and folders (such as ~/.ssh) and files over 25 MB are
+            refused. With attachments the reply is saved as a draft, not
+            sent: send it with send_draft once the user has checked it.
 
     Returns:
         Confirmation (and the draft's entry_id when send=false), or an error.
@@ -1267,12 +1352,18 @@ async def reply_email(
         eid = validate_id(entry_id)
     except ValueError as e:
         return _error(str(e))
+    try:
+        files = _attachment_files(attachments)
+    except ValueError as e:
+        return _error(str(e))
+    send = send and not files
+    prelude, attach = _attachment_lines("replyMsg", files)
     all_flag = "true" if reply_all else "false"
-    script = f'''tell application "Microsoft Outlook"
+    script = f'''{prelude}tell application "Microsoft Outlook"
     set m to message id {eid}
     set msubject to subject of m
     set replyMsg to reply to m opening window false reply to all {all_flag}
-{_prepend_body_lines("replyMsg", body)}{_finish_lines("replyMsg", send)}    return msubject & "{DELIM}" & (resultId as text)
+{_prepend_body_lines("replyMsg", body)}{attach}{_finish_lines("replyMsg", send)}    return msubject & "{DELIM}" & (resultId as text)
 end tell'''
 
     try:
@@ -1280,8 +1371,11 @@ end tell'''
         subject, _, draft_id = raw.partition(DELIM)
         if send:
             return f"Reply sent to '{subject}' (reply_all={reply_all})"
-        return json.dumps({"status": "draft_saved", "entry_id": draft_id.strip(),
-                           "in_reply_to": subject, "reply_all": reply_all}, indent=2)
+        result = {"status": "draft_saved", "entry_id": draft_id.strip(),
+                  "in_reply_to": subject, "reply_all": reply_all}
+        if files:
+            result.update(attachments=[Path(f).name for f in files], note=_ATTACHMENT_NOTE)
+        return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error replying to email: {e}"
 
@@ -1293,6 +1387,7 @@ async def forward_email(
     body: str = "",
     cc: str = "",
     send: bool = True,
+    attachments: list[str] | None = None,
 ) -> str:
     """Forward an email, with its attachments, to other recipients.
 
@@ -1306,21 +1401,28 @@ async def forward_email(
         body: Optional. Text placed above the forwarded message.
         cc: Optional. CC recipients, separated by semicolons.
         send: If true (default), send immediately. If false, save as draft.
+        attachments: Optional. Absolute paths of files to attach. Hidden
+            files and folders (such as ~/.ssh) and files over 25 MB are
+            refused. With attachments the forward is saved as a draft, not
+            sent: send it with send_draft once the user has checked it.
 
     Returns:
         Confirmation (and the draft's entry_id when send=false), or an error.
     """
     try:
         eid = validate_id(entry_id)
+        files = _attachment_files(attachments)
     except ValueError as e:
         return _error(str(e))
     if not to.strip():
         return _error("At least one recipient is required")
-    script = f'''tell application "Microsoft Outlook"
+    send = send and not files
+    prelude, attach = _attachment_lines("fwdMsg", files)
+    script = f'''{prelude}tell application "Microsoft Outlook"
     set m to message id {eid}
     set msubject to subject of m
     set fwdMsg to forward m opening window false
-{_recipient_lines("fwdMsg", to, "to recipient")}{_recipient_lines("fwdMsg", cc, "cc recipient")}{_prepend_body_lines("fwdMsg", body)}{_finish_lines("fwdMsg", send)}    return msubject & "{DELIM}" & (resultId as text)
+{_recipient_lines("fwdMsg", to, "to recipient")}{_recipient_lines("fwdMsg", cc, "cc recipient")}{_prepend_body_lines("fwdMsg", body)}{attach}{_finish_lines("fwdMsg", send)}    return msubject & "{DELIM}" & (resultId as text)
 end tell'''
 
     try:
@@ -1328,8 +1430,11 @@ end tell'''
         subject, _, draft_id = raw.partition(DELIM)
         if send:
             return f"Forwarded '{subject}' to {to}"
-        return json.dumps({"status": "draft_saved", "entry_id": draft_id.strip(),
-                           "forwarded": subject, "to": to}, indent=2)
+        result = {"status": "draft_saved", "entry_id": draft_id.strip(),
+                  "forwarded": subject, "to": to}
+        if files:
+            result.update(attachments=[Path(f).name for f in files], note=_ATTACHMENT_NOTE)
+        return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error forwarding email: {e}"
 
@@ -2961,6 +3066,94 @@ end tell'''
         }, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error reading links: {e}"
+
+
+@mcp.tool()
+async def get_email_headers(entry_id: str, include_raw: bool = False) -> str:
+    """Read where an email came from and whether its sender is genuine.
+
+    Reports the receiving server's verdicts on the sender (SPF, DKIM, DMARC
+    and Microsoft's compauth), the servers it passed through, Microsoft's
+    spam score, and warnings such as a failed check or replies going to
+    another domain. Use it when an email might be phishing or spoofed. The
+    verdicts come from the user's own mail server; everything else in the
+    headers could have been written by the sender.
+
+    Args:
+        entry_id: The numeric ID of the email.
+        include_raw: Also return the raw headers (up to 20 000 characters).
+
+    Returns:
+        JSON with from, reply_to, return_path, authentication, spam, route
+        (newest hop first) and warnings.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {eid}
+    set mheaders to ""
+    try
+        set mheaders to headers of m
+    end try
+    return (subject of m) & "{DELIM}" & mheaders
+end tell'''
+    try:
+        subject, _, raw = (await bridge.run(script)).partition(DELIM)
+        if not raw.strip():
+            return _error("Outlook has no headers for this email (a draft, or not downloaded yet)")
+        result = {"entry_id": str(eid), "subject": html.unescape(_clean(subject))}
+        result.update(mail_headers.analyse(raw))
+        if include_raw:
+            result["raw"] = raw[:20000]
+        return json.dumps(result, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error reading headers: {e}"
+
+
+_OPEN_KINDS = {"email": ("message", "subject"), "event": ("calendar event", "subject"),
+               "task": ("task", "name"), "contact": ("contact", "display name"),
+               "note": ("note", "name")}
+
+
+@mcp.tool()
+async def open_in_outlook(entry_id: str, item_type: str = "email") -> str:
+    """Open an item in its own Outlook window, in front of the user.
+
+    Use it to let the user review a draft (from save_draft, reply_email or
+    forward_email with send=false, or one with attachments) before it is
+    sent, or to show them an email, event, task, contact or note.
+
+    Args:
+        entry_id: The numeric ID of the item.
+        item_type: "email" (default), "event", "task", "contact" or "note".
+
+    Returns:
+        Confirmation with the item's subject or name.
+    """
+    kind = _OPEN_KINDS.get(item_type.lower().strip())
+    if not kind:
+        return _error("item_type must be 'email', 'event', 'task', 'contact' or 'note'")
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set theItem to {kind[0]} id {eid}
+    open theItem
+    activate
+    set label to ""
+    try
+        set label to {kind[1]} of theItem
+    end try
+    return label
+end tell'''
+    try:
+        label = await bridge.run(script)
+        return f"Opened in Outlook: '{_clean(label)}'"
+    except Exception as e:
+        return f"Error opening in Outlook: {e}"
 
 
 # =====================================================================
