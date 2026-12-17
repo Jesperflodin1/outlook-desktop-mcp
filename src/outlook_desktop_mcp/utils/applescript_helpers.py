@@ -1,6 +1,7 @@
 """Helpers for building and parsing AppleScript safely."""
 import html
 import re
+import secrets
 from datetime import datetime
 
 # AppleScript coercion of a date to local ISO 8601 text, e.g.
@@ -290,10 +291,26 @@ def exchange_account_lines(var: str, account: str = "") -> str:
     )
 
 
-# Delimiters for structured AppleScript output. Unicode control pictures
-# (SYMBOL FOR UNIT/RECORD/GROUP SEPARATOR) do not occur in real mail or
-# calendar text, unlike the earlier "|||" and "===" which newsletters and
-# signatures use and which split records in the wrong place.
-DELIM = "␟"
-RECORD_DELIM = "␞"
-SECTION_DELIM = "␝"
+# Delimiters for structured AppleScript output. The scripts join Outlook
+# fields with them and the tools split on them, so text inside a field must
+# never contain one: an incoming email whose subject, sender name or body
+# held a delimiter could forge fields or whole records, such as a fake
+# entry_id for the model to act on. Any fixed string can be typed into an
+# email, so each delimiter carries a random token drawn when the server
+# starts. No sender can know it, and it never reaches the model: the tools
+# return parsed fields, and bridge errors pass through redact_delimiters().
+# The Unicode control pictures (SYMBOL FOR UNIT/RECORD/GROUP SEPARATOR)
+# around the token keep raw output readable when debugging.
+_DELIM_TOKEN = secrets.token_hex(16)
+DELIM = f"␟{_DELIM_TOKEN}␟"
+RECORD_DELIM = f"␞{_DELIM_TOKEN}␞"
+SECTION_DELIM = f"␝{_DELIM_TOKEN}␝"
+
+
+def redact_delimiters(text: str) -> str:
+    """`text` with the delimiters' secret token removed.
+
+    For error text that may reach the model, and from there a reply to the
+    sender of the email being read.
+    """
+    return text.replace(_DELIM_TOKEN, "")
