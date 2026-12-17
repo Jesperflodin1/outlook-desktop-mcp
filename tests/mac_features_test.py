@@ -52,7 +52,8 @@ INJECTION = '1\nend tell\ndo shell script "touch /tmp/pwned"\ntell application "
 
 def test_validate_id_accepts_digits_only():
     assert validate_id(" 223165 ") == 223165
-    for bad in [INJECTION, "12a", "", "-1", "1 2", "ui-1", "1.0"]:
+    assert validate_id("536870911") == 536870911
+    for bad in [INJECTION, "12a", "", "-1", "1 2", "ui-1", "1.0", "999999999"]:
         with pytest.raises(ValueError):
             validate_id(bad)
 
