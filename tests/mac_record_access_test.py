@@ -31,3 +31,10 @@ def test_localized_builtin_folder_names_use_keywords():
     assert resolve_folder_ref("Skickade objekt") == "sent items"
     assert resolve_folder_ref("Posteingang") == "inbox"
     assert resolve_folder_ref("Projekt X") == 'mail folder "Projekt X"'
+
+
+def test_record_lists_are_stored_before_looping():
+    # `repeat with c in (category of m)` yields references Outlook cannot
+    # resolve ("Can't make item 1 of ... into type specifier"): the list must
+    # be put in a variable first. Seen with categories and contact emails.
+    assert not re.search(r"repeat with \w+ in \((category|email addresses) of ", SERVER_MAC)

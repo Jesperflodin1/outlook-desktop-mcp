@@ -859,7 +859,8 @@ async def read_email(
     end try
     set mcats to ""
     try
-        repeat with c in (category of m)
+        set catList to category of m
+        repeat with c in catList
             set cRec to contents of c
             set mcats to mcats & (name of cRec) & ";"
         end repeat
@@ -2792,7 +2793,8 @@ def _category_lines(item: str, names: list[str], mode: str) -> str:
             if {wanted} does not contain (n as text) then set end of finalNames to (n as text)
         end repeat'''
     return f'''        set curNames to {{}}
-        repeat with c in (category of {item})
+        set curCats to category of {item}
+        repeat with c in curCats
             set cRec to contents of c
             set end of curNames to (name of cRec)
         end repeat
@@ -3378,7 +3380,8 @@ async def search_contacts(query: str, count: int = 10) -> str:
         repeat with c in contacts
             set cRef to contents of c
             try
-                repeat with e in (email addresses of cRef)
+                set eaList to email addresses of cRef
+                repeat with e in eaList
                     set eRec to contents of e
                     if (address of eRec) contains "{q}" then
                         set end of found to cRef
@@ -3397,7 +3400,8 @@ async def search_contacts(query: str, count: int = 10) -> str:
         set cRef to contents of c
         set emailsText to ""
         try
-            repeat with e in (email addresses of cRef)
+            set eaList to email addresses of cRef
+            repeat with e in eaList
                 set eRec to contents of e
                 set emailsText to emailsText & (address of eRec) & ";"
             end repeat
