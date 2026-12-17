@@ -16,7 +16,6 @@ to the user.
 """
 from __future__ import annotations
 
-import html
 import re
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
@@ -198,7 +197,10 @@ def extract_links(html_content: str, context_chars: int = 160) -> list[dict]:
     full = "".join(parser.text)
     results = []
     for i, link in enumerate(parser.links, start=1):
-        url = html.unescape(link["href"])
+        # HTMLParser has already decoded the entities in the href once, as a
+        # browser does. Decoding again would turn "&amp;sol;" into "/", so a
+        # link a browser opens on another host could pass as Safe Links.
+        url = link["href"]
         target = unwrap(url)
         text = _squash("".join(link["text"]))
         before = _squash(full[max(0, link["start"] - context_chars):link["start"]])

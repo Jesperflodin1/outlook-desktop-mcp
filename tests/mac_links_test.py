@@ -114,6 +114,17 @@ def test_extract_links_does_not_unwrap_a_backslash_lookalike():
     assert [l["target"] for l in links] == [fake, "https://good.example/"]
 
 
+def test_extract_links_decodes_entities_in_href_once():
+    # A browser decodes the href once, to ".com&sol;@evil.example": the part
+    # before "@" is user info, so it opens evil.example. Decoding twice
+    # would turn "&sol;" into "/" and make the link look like Safe Links.
+    href = f"https://{SL}&amp;sol;@evil.example/?{INNER}"
+    once = f"https://{SL}&sol;@evil.example/?{INNER}"
+    link = extract_links(f'<a href="{href}">Granska</a>')[0]
+    assert link["url"] == once
+    assert link["target"] == once
+
+
 def test_extract_links_tells_the_two_har_links_apart():
     links = extract_links(HTML)
     by_text = [(l["text"], l["target"], l["kind"], l["likely_unsubscribe"]) for l in links]
