@@ -602,25 +602,46 @@ async def send_draft(entry_id: str) -> str:
         return _error(str(e))
     # The dialog text is built from AppleScript variables, never from the
     # script source, so a subject or file name cannot inject AppleScript.
-    script = f'''tell application "Microsoft Outlook"
+    # Each value is collapsed to one short line (a subject with line breaks
+    # could otherwise fake a "To:" line), recipients and attachments come
+    # before the subject, and if any of them cannot be read, nothing is sent.
+    script = f'''on oneLine(t, maxLen)
+    set t to t as text
+    set AppleScript's text item delimiters to {{return, linefeed, tab, character id 11, character id 12, character id 133, character id 8232, character id 8233}}
+    set parts to text items of t
+    set AppleScript's text item delimiters to " "
+    set t to parts as text
+    set AppleScript's text item delimiters to ""
+    if (length of t) > maxLen then set t to (text 1 thru maxLen of t) & "..."
+    return t
+end oneLine
+
+tell application "Microsoft Outlook"
     set m to message id {eid}
     set msubject to subject of m
     set attCount to count of attachments of m
     if attCount > 0 then
-        set prompt to "Send this email with " & attCount & " attachment(s)?" & return & return & "Subject: " & msubject & return
-        set prompt to prompt & "To:"
+        set rcptCount to count of recipients of m
+        set shown to 0
+        set prompt to "Send this email with " & attCount & " attachment(s)?" & return & return & "To:"
         repeat with r in (recipients of m)
             try
                 set eaRec to email address of r
-                set prompt to prompt & " " & (address of eaRec)
+                set prompt to prompt & return & "  " & (my oneLine(address of eaRec, 80))
+                set shown to shown + 1
             end try
         end repeat
+        if shown is not rcptCount or rcptCount is 0 then return "NOT_CONFIRMED"
+        set shown to 0
         set prompt to prompt & return & "Attachments:"
         repeat with a in (attachments of m)
             try
-                set prompt to prompt & return & "  " & (name of a)
+                set prompt to prompt & return & "  " & (my oneLine(name of a, 80))
+                set shown to shown + 1
             end try
         end repeat
+        if shown is not attCount then return "NOT_CONFIRMED"
+        set prompt to prompt & return & "Subject: " & (my oneLine(msubject, 120))
         activate
         try
             set answer to display dialog prompt buttons {{"Cancel", "Send"}} default button "Cancel" cancel button "Cancel" with title "Outlook MCP: send with attachments?" with icon caution giving up after {CONFIRM_TIMEOUT}
@@ -2212,7 +2233,7 @@ def _recurrence_lines(var: str, start: str, recurrence: str, interval: int, days
         return "", "", ""
     if kind not in _RECURRENCES:
         raise ValueError(f"recurrence must be one of: {', '.join(_RECURRENCES)}")
-    interval = int(interval or 1)
+    interval = 1 if interval is None else int(interval)
     if not 1 <= interval <= 99:
         raise ValueError("recurrence_interval must be 1 to 99")
     if until and count:
@@ -2888,17 +2909,21 @@ async def get_task(entry_id: str) -> str:
     try
         set tstartdate to (start date of t) {ISO}
     end try
+    set treminder to ""
+    try
+        set treminder to (reminder date time of t) {ISO}
+    end try
     set tbody to ""
     try
         set tbody to plain text content of t
     end try
-    return (tid as text) & "{DELIM}" & tname & "{DELIM}" & tdue & "{DELIM}" & (tflag as text) & "{DELIM}" & (tpriority as text) & "{DELIM}" & tstartdate & "{DELIM}" & tbody
+    return (tid as text) & "{DELIM}" & tname & "{DELIM}" & tdue & "{DELIM}" & (tflag as text) & "{DELIM}" & (tpriority as text) & "{DELIM}" & tstartdate & "{DELIM}" & treminder & "{DELIM}" & tbody
 end tell'''
 
     try:
         raw = await bridge.run(script)
-        parts = raw.split(DELIM, 6)
-        if len(parts) < 7:
+        parts = raw.split(DELIM, 7)
+        if len(parts) < 8:
             return _error("Failed to parse task data")
 
         result = {
@@ -2908,7 +2933,8 @@ end tell'''
             "complete": parts[3].strip() == "completed",
             "priority": parts[4].strip(),
             "start_date": _clean(parts[5]) or None,
-            "body": _truncate(_clean(parts[6])),
+            "reminder": _clean(parts[6]) or None,
+            "body": _truncate(_clean(parts[7])),
         }
         return json.dumps(result, indent=2, default=str)
     except Exception as e:
@@ -2921,6 +2947,8 @@ async def create_task(
     body: str = "",
     due_date: str = "",
     importance: str = "normal",
+    start_date: str = "",
+    reminder: str = "",
 ) -> str:
     """Create a new task in Outlook.
 
@@ -2929,6 +2957,9 @@ async def create_task(
         body: Optional. Task description or notes.
         due_date: Optional. Due date in ISO 8601 format (e.g. "2026-03-01").
         importance: Optional. "low", "normal" (default), or "high".
+        start_date: Optional. When work on it starts (ISO 8601).
+        reminder: Optional. When Outlook should remind about it, a date
+            and time in ISO 8601, e.g. "2026-12-18 09:00".
 
     Returns:
         Confirmation with task subject and entry_id.
@@ -2945,9 +2976,13 @@ async def create_task(
     if body:
         props += f', content:"{escape(text_to_html(body))}"'
 
-    script = f'''tell application "Microsoft Outlook"
+    try:
+        prelude, extra = _todo_date_lines("newTask", start_date=start_date, reminder=reminder)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''{prelude}tell application "Microsoft Outlook"
     set newTask to make new task with properties {{{props}}}
-    return (id of newTask as text) & "{DELIM}" & (name of newTask)
+{extra}    return (id of newTask as text) & "{DELIM}" & (name of newTask)
 end tell'''
 
     try:
@@ -2959,9 +2994,97 @@ end tell'''
             "subject": parts[1].strip() if len(parts) > 1 else subject,
             "due_date": due_date or None,
         }
+        if start_date:
+            result["start_date"] = start_date
+        if reminder:
+            result["reminder"] = reminder
         return json.dumps(result, indent=2, default=str)
     except Exception as e:
         return f"Error creating task: {e}"
+
+
+def _todo_date_lines(var: str, **dates: str) -> tuple[str, str]:
+    """(prelude, lines) setting the to-do dates of `var` (a task or a
+    message): keyword due_date, start_date or reminder, each an ISO date
+    or "clear" to remove it."""
+    props = {"due_date": "due date", "start_date": "start date", "reminder": "reminder date time"}
+    prelude, lines = "", ""
+    for key, value in dates.items():
+        if not value:
+            continue
+        if value.strip().lower() == "clear":
+            lines += f"    set {props[key]} of {var} to missing value\n"
+            continue
+        dt = parse_iso(value, key)
+        name = "todo" + "".join(w.title() for w in key.split("_"))
+        prelude += date_component_lines(name, dt) + "\n"
+        lines += f"    set {props[key]} of {var} to {name}\n"
+    return prelude, lines
+
+
+@mcp.tool()
+async def update_task(
+    entry_id: str,
+    subject: str = "",
+    body: str = "",
+    due_date: str = "",
+    start_date: str = "",
+    reminder: str = "",
+    importance: str = "",
+) -> str:
+    """Change a task: its title, notes, dates, reminder or importance.
+
+    Only the arguments given are changed. To remove a date or the reminder,
+    pass "clear". complete_task marks it done.
+
+    Args:
+        entry_id: The numeric ID of the task.
+        subject: New title.
+        body: New notes (replaces the old ones).
+        due_date: New due date (ISO 8601), or "clear".
+        start_date: New start date (ISO 8601), or "clear".
+        reminder: When to remind (ISO 8601 date and time), or "clear".
+        importance: "low", "normal" or "high".
+
+    Returns:
+        JSON with the task's title, due date and reminder after the change.
+    """
+    try:
+        eid = validate_id(entry_id)
+        prelude, lines = _todo_date_lines("t", due_date=due_date, start_date=start_date,
+                                          reminder=reminder)
+    except ValueError as e:
+        return _error(str(e))
+    if subject.strip():
+        lines += f'    set name of t to "{escape(subject.strip())}"\n'
+    if body:
+        lines += f'    set content of t to "{escape(text_to_html(body))}"\n'
+    if importance:
+        key = importance.lower().strip()
+        if key not in _IMPORTANCE:
+            return _error("importance must be 'low', 'normal' or 'high'")
+        lines += f"    set priority of t to {_IMPORTANCE[key]}\n"
+    if not lines:
+        return _error("Nothing to change: give at least one field")
+    script = f'''{prelude}tell application "Microsoft Outlook"
+    set t to task id {eid}
+{lines}    set tdue to ""
+    try
+        set tdue to (due date of t) {ISO}
+    end try
+    set trem to ""
+    try
+        set trem to (reminder date time of t) {ISO}
+    end try
+    return (name of t) & "{DELIM}" & tdue & "{DELIM}" & trem
+end tell'''
+    try:
+        name, due, rem = (await bridge.run(script)).split(DELIM)[:3]
+        return json.dumps({"status": "updated", "entry_id": str(eid), "subject": _clean(name),
+                           "due_date": _clean(due) or None, "reminder": _clean(rem) or None},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error updating task: {e}"
 
 
 async def _task_action(entry_id: str, action_lines: str, label: str) -> str:
@@ -3012,6 +3135,198 @@ async def delete_task(entry_id: str) -> str:
 # ATTACHMENT TOOLS
 # =====================================================================
 
+
+
+# ---------------------------------------------------------------------
+# Reminders
+# ---------------------------------------------------------------------
+
+@mcp.tool()
+async def list_reminders(days: int = 7) -> str:
+    """List the reminders Outlook will show in the coming days, soonest
+    first: for calendar events (recurring series included), tasks and
+    flagged emails.
+
+    Args:
+        days: How many days ahead to look. Default 7, max 60.
+
+    Returns:
+        JSON with from, until and reminders: [{type, entry_id, subject,
+        reminder_at, and starts (events) or due_date (tasks, emails)}].
+    """
+    days = max(1, min(int(days or 7), 60))
+    now = datetime.now().replace(microsecond=0)
+    until = now + timedelta(days=days)
+    reminders, notes = [], []
+    try:
+        # A reminder can come well before the event: look a week further.
+        events = await _collect_events(now, until + timedelta(days=7), 500)
+        series = sorted({int(x) for x in (e.get("series_id") or e["entry_id"] for e in events)
+                         if str(x).isdigit()})
+        minutes = {}
+        if series:
+            script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with eidRef in {{{", ".join(map(str, series))}}}
+        set eid to contents of eidRef
+        try
+            set e to calendar event id eid
+            if has reminder of e then set output to output & (eid as text) & "{DELIM}" & ((reminder time of e) as text) & "{RECORD_DELIM}"
+        end try
+    end repeat
+    return output
+end tell'''
+            for record in (await bridge.run(script)).split(RECORD_DELIM):
+                sid, _, mins = record.partition(DELIM)
+                if sid.strip().isdigit() and mins.strip().lstrip("-").isdigit():
+                    minutes[sid.strip()] = int(mins)
+        for e in events:
+            mins = minutes.get(str(e.get("series_id") or e["entry_id"]))
+            start = _event_dt(e["start"])
+            if mins is None or start is None:
+                continue
+            at = start - timedelta(minutes=mins)
+            if now <= at <= until:
+                reminders.append({"type": "event", "entry_id": e["entry_id"], "subject": e["subject"],
+                                  "reminder_at": at.isoformat(), "starts": e["start"]})
+
+        script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with t in (every task whose todo flag is not completed)
+        set tRef to contents of t
+        try
+            set trem to (reminder date time of tRef) {ISO}
+            set tdue to ""
+            try
+                set tdue to (due date of tRef) {ISO}
+            end try
+            set output to output & ((id of tRef) as text) & "{DELIM}" & (name of tRef) & "{DELIM}" & trem & "{DELIM}" & tdue & "{RECORD_DELIM}"
+        end try
+    end repeat
+    return output
+end tell'''
+        for record in (await bridge.run(script)).split(RECORD_DELIM):
+            p = record.split(DELIM)
+            if len(p) >= 4 and now.isoformat() <= p[2].strip() <= until.isoformat():
+                reminders.append({"type": "task", "entry_id": p[0].strip(), "subject": _clean(p[1]),
+                                  "reminder_at": p[2].strip(), "due_date": _clean(p[3]) or None})
+
+        found = None
+        if outlook_db.candidates():
+            scope = Scope(all_mail_roots=True, exclude_trash=True)
+            found = await _from_database(outlook_db.search, scope,
+                                         MessageFilter(flag_states=(FLAGGED,), has_reminder=True), 200)
+        if found is None:
+            notes.append("Reminders on flagged emails need Outlook's database and are not included.")
+        elif found[1].ids:
+            script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with midRef in {{{", ".join(map(str, found[1].ids))}}}
+        set mid to contents of midRef
+        try
+            set m to message id mid
+            set mrem to (reminder date time of m) {ISO}
+            set mdue to ""
+            try
+                set mdue to (due date of m) {ISO}
+            end try
+            set output to output & (mid as text) & "{DELIM}" & (subject of m) & "{DELIM}" & mrem & "{DELIM}" & mdue & "{RECORD_DELIM}"
+        end try
+    end repeat
+    return output
+end tell'''
+            for record in (await bridge.run(script)).split(RECORD_DELIM):
+                p = record.split(DELIM)
+                if len(p) >= 4 and now.isoformat() <= p[2].strip() <= until.isoformat():
+                    reminders.append({"type": "email", "entry_id": p[0].strip(),
+                                      "subject": html.unescape(_clean(p[1])),
+                                      "reminder_at": p[2].strip(), "due_date": _clean(p[3]) or None})
+        reminders.sort(key=lambda r: r["reminder_at"])
+        result = {"from": now.isoformat(), "until": until.isoformat(), "reminders": reminders}
+        if notes:
+            result["note"] = " ".join(notes)
+        return json.dumps(result, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error listing reminders: {e}"
+
+
+@mcp.tool()
+async def set_reminder(
+    entry_id: str,
+    item_type: str = "task",
+    at: str = "",
+    minutes_before: int = -1,
+    clear: bool = False,
+) -> str:
+    """Set or remove the reminder of a task, a calendar event or an email.
+
+    Args:
+        entry_id: The numeric ID of the item.
+        item_type: "task" (default), "event" or "email". An email that is
+            not flagged is flagged for follow-up first.
+        at: When to remind, ISO 8601 date and time (e.g. "2026-12-18
+            09:00"). Needed for tasks and emails; for events it is turned
+            into minutes before the start.
+        minutes_before: For events: minutes before the start (0 = at the
+            start). Used instead of `at`.
+        clear: Remove the reminder instead.
+
+    Returns:
+        JSON with the item and its reminder after the change.
+    """
+    kind = item_type.lower().strip()
+    refs = {"task": "task", "event": "calendar event", "email": "message"}
+    if kind not in refs:
+        return _error("item_type must be 'task', 'event' or 'email'")
+    try:
+        eid = validate_id(entry_id)
+        at_dt = parse_iso(at, "at") if at.strip() and not clear else None
+    except ValueError as e:
+        return _error(str(e))
+    prelude = date_component_lines("remAt", at_dt) + "\n" if at_dt else ""
+    if kind == "event":
+        if clear:
+            lines = "    set has reminder of x to false\n"
+        elif minutes_before is not None and int(minutes_before) >= 0:
+            lines = (f"    set has reminder of x to true\n"
+                     f"    set reminder time of x to {int(minutes_before)}\n")
+        elif at_dt:
+            lines = ("    set remMinutes to ((start time of x) - remAt) div 60\n"
+                     '    if remMinutes < 0 then error "The reminder would come after the event starts"\n'
+                     "    set has reminder of x to true\n"
+                     "    set reminder time of x to remMinutes\n")
+        else:
+            return _error("Give minutes_before or at, or clear=true")
+        result_lines = f'''    set rem to "none"
+    if has reminder of x then set rem to ((reminder time of x) as text) & " minutes before the start"
+    return (subject of x) & "{DELIM}" & rem'''
+    else:
+        if clear:
+            lines = "    set reminder date time of x to missing value\n"
+        elif at_dt:
+            lines = "    set reminder date time of x to remAt\n"
+            if kind == "email":
+                lines = "    if (todo flag of x) = not flagged then set todo flag of x to not completed\n" + lines
+        else:
+            return _error("Give at (an ISO 8601 date and time), or clear=true")
+        label = "name" if kind == "task" else "subject"
+        result_lines = f'''    set rem to "none"
+    try
+        set rem to (reminder date time of x) {ISO}
+    end try
+    return ({label} of x) & "{DELIM}" & rem'''
+    script = f'''{prelude}tell application "Microsoft Outlook"
+    set x to {refs[kind]} id {eid}
+{lines}{result_lines}
+end tell'''
+    try:
+        label, _, rem = (await bridge.run(script)).partition(DELIM)
+        return json.dumps({"status": "updated", "entry_id": str(eid), "item_type": kind,
+                           "subject": html.unescape(_clean(label)),
+                           "reminder": None if rem.strip() in ("none", "missing value", "") else rem.strip()},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error setting reminder: {e}"
 @mcp.tool()
 async def list_attachments(entry_id: str) -> str:
     """List all attachments on an email.

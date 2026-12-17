@@ -48,9 +48,11 @@ class MessageFilter:
     has_attachments: bool = False
     mentions_me: bool = False
     category: str = ""
+    has_reminder: bool = False
 
     def needs_database(self) -> bool:
-        return self.has_attachments or self.mentions_me or bool(self.category.strip())
+        return (self.has_attachments or self.mentions_me or self.has_reminder
+                or bool(self.category.strip()))
 
 
 @dataclass
@@ -156,6 +158,8 @@ def _filter_sql(flt: MessageFilter) -> tuple[list[str], list]:
         where.append("coalesce(Message_HasAttachment, 0) = 1")
     if flt.mentions_me:
         where.append("coalesce(Message_MentionedMe, 0) = 1")
+    if flt.has_reminder:
+        where.append("coalesce(Record_HasReminder, 0) = 1")
     if flt.category.strip():
         where.append("Record_RecordID IN (SELECT mc.Record_RecordID FROM Mail_Categories mc "
                      "JOIN Categories c ON c.Record_RecordID = mc.Category_RecordID "

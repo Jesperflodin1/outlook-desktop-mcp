@@ -7,12 +7,15 @@ lines trace the servers the email passed through, newest first.
 
 Any header could also have been written by the sender. A verdict counts
 as verified when the user's own mail system wrote it:
-- it appears before the first Received line added by a server outside the
-  organisation of the receiving servers (each server adds its headers at
-  the top), or
-- its authserv-id belongs to the provider of the user's account: RFC 8601
-  has receivers delete incoming Authentication-Results that carry their
-  own authserv-id, so such a header cannot come from outside.
+- it appears above the entry hop: each server adds its headers at the top,
+  so reading from the top, the user's servers' headers end with the first
+  Received line where a server of the receiving organisation took the mail
+  from a host that is not demonstrably its own. Everything below that line,
+  or below a Received line by an unknown host, came from outside; or
+- its authserv-id is one a known provider uses for the user's account
+  (Google, iCloud): RFC 8601 has receivers delete incoming
+  Authentication-Results carrying their own authserv-id, and these
+  providers do, so such a header cannot come from outside.
 Other verdicts are reported as unverified.
 """
 import re
@@ -53,6 +56,17 @@ _FAMILIES = {
     "apple": ("icloud.com", "me.com", "mac.com", "apple.com"),
 }
 _INTERNAL = (".localdomain", ".local", ".internal", ".lan", ".localhost")
+# authserv-ids of providers that delete incoming headers carrying them,
+# trusted only for accounts of that provider.
+_AUTHSERV_IDS = {"google": ("mx.google.com",), "apple": (".icloud.com",)}
+# Public suffixes of two labels: an organisation there is three labels.
+_TWO_LABEL_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "co.nz", "org.nz", "net.nz",
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "com.br", "net.br", "org.br",
+    "co.za", "org.za", "com.cn", "net.cn", "org.cn", "com.tw", "co.kr", "co.in",
+    "net.in", "org.in", "com.mx", "com.ar", "com.tr", "co.il", "com.sg", "com.hk",
+}
 
 
 def _org(host: str) -> str:
@@ -66,11 +80,17 @@ def _org(host: str) -> str:
         if any(host == d or host.endswith("." + d) for d in domains):
             return family
     labels = host.split(".")
-    return ".".join(labels[-2:]) if len(labels) >= 2 else host
+    size = 3 if ".".join(labels[-2:]) in _TWO_LABEL_SUFFIXES else 2
+    return ".".join(labels[-size:])
 
 
 def _by_host(received: str) -> str:
-    m = re.search(r"\bby\s+([^\s;()]+)", received, re.I)
+    m = re.search(r"\bby\s+([^\s;()]+)", _strip_comments(received), re.I)
+    return m.group(1) if m else ""
+
+
+def _from_host(received: str) -> str:
+    m = re.match(r"\s*from\s+([^\s;()]+)", _strip_comments(received), re.I)
     return m.group(1) if m else ""
 
 
@@ -124,31 +144,48 @@ def _domain(address: str) -> str:
     return parseaddr(address)[1].rpartition("@")[2].lower()
 
 
-def _authserv_org(value: str) -> str:
+def _authserv_trusted(value: str, provider: str) -> bool:
+    """Whether the header's authserv-id is one `provider` strips from
+    incoming mail."""
     head = _strip_comments(value).split(";", 1)[0].strip()
-    return "" if "=" in head else _org(head.split()[0] if head else "")
+    if not provider or not head or "=" in head:
+        return False
+    sid = head.split()[0].lower().rstrip(".")
+    return any(sid == known or (known.startswith(".") and sid.endswith(known))
+               for known in _AUTHSERV_IDS.get(provider, ()))
 
 
 def analyse(raw: str, account_domain: str = "") -> dict:
     """The authentication verdicts, route, spam score and warnings of an
     email's raw headers. account_domain is the domain of the account that
-    received it, used to recognise its provider's authserv-id."""
+    received it: for a Google or iCloud account, that provider's own
+    authserv-ids are trusted."""
     headers = ordered_headers(raw)
-    receiver = _org(account_domain) if account_domain else ""
+    provider = _org(account_domain) if account_domain else ""
+    provider = provider if provider in _AUTHSERV_IDS else ""
 
     def first(name: str) -> str:
         return next((v for n, v in headers if n == name), "")
 
     received = [v for n, v in headers if n == "received"]
-    org = next((o for o in (_org(_by_host(v)) for v in received) if o), "")
+    org = _org(_by_host(received[0])) if received else ""
 
-    # Split the headers where the email entered the organisation: at the
-    # first Received line whose receiving host lies outside it.
+    # The user's own headers end at the entry hop: the first Received line,
+    # from the top, where the organisation's server took the mail from a
+    # host that is not demonstrably its own. A Received line by an unknown
+    # host ends them too, before it.
     own, foreign = [], []
     inside = bool(org)
     for name, value in headers:
-        if name == "received" and inside and _org(_by_host(value)) not in ("", org):
-            inside = False
+        if name == "received" and inside:
+            if _org(_by_host(value)) != org:
+                inside = False
+                foreign.append((name, value))
+                continue
+            own.append((name, value))
+            if _org(_from_host(value)) != org:
+                inside = False  # the entry hop: everything below came from outside
+            continue
         (own if inside else foreign).append((name, value))
 
     def collect(block, trusted_only=False):
@@ -156,7 +193,7 @@ def analyse(raw: str, account_domain: str = "") -> dict:
         for name, value in block:
             if name != "authentication-results":
                 continue
-            if trusted_only and not (receiver and _authserv_org(value) == receiver):
+            if trusted_only and not _authserv_trusted(value, provider):
                 continue
             for method, found in parse_auth_results(value).items():
                 results.setdefault(method, []).extend(found)

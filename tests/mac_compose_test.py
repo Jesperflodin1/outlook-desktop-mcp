@@ -240,3 +240,44 @@ def test_send_draft_not_confirmed(fake):
     fake("NOT_CONFIRMED")
     result = run(server_mac.send_draft("9"))
     assert "Not sent" in result and "still in Drafts" in result
+
+
+def test_a_forged_verdict_directly_below_the_entry_hop_is_unverified():
+    forged = ("Received: from mail.evil.example (5.6.7.8) by AM2PEPF0001.mail.protection.outlook.com\n"
+              "Authentication-Results: spf=pass; dkim=pass; dmarc=pass header.from=bank.se\n"
+              "From: Bank <info@bank.se>\n")
+    assert not mail_headers.analyse(forged)["authentication"]["verified"]
+
+
+def test_an_unknown_receiving_host_ends_trust():
+    padded = ("Received: from a by mx.region.se\n"
+              "Received: from b by 10.0.0.1\n"  # added by the sender to stretch trust
+              "Authentication-Results: spf=pass\nFrom: a@b.se\n")
+    assert not mail_headers.analyse(padded)["authentication"]["verified"]
+
+
+def test_authserv_id_is_trusted_only_for_known_providers():
+    hdr = "Received: from x by mx.region.se\nAuthentication-Results: mx.region.se; spf=pass\nFrom: a@b.se\n"
+    # Below the entry hop, and region.se is no provider known to strip it.
+    assert not mail_headers.analyse(hdr.replace("from x", "from mail.evil.example"), "region.se")["authentication"]["verified"]
+    gmail = "Received: by 2002:a05::1\nAuthentication-Results: mx.google.com; spf=pass\nFrom: a@b.se\n"
+    assert mail_headers.analyse(gmail, "gmail.com")["authentication"]["verified"]
+    assert not mail_headers.analyse(gmail, "region.se")["authentication"]["verified"]
+
+
+def test_two_label_public_suffixes():
+    assert mail_headers._org("mx.example.co.uk") == "example.co.uk"
+    assert mail_headers._org("mail.evil.co.uk") != mail_headers._org("mx.example.co.uk")
+    assert mail_headers._org("AM0PR02.outlook.office365.com") == mail_headers._org("x.prod.outlook.com")
+
+
+def test_send_draft_dialog_cannot_be_faked_by_the_subject(fake):
+    bridge = fake("NOT_CONFIRMED")
+    run(server_mac.send_draft("9"))
+    script = bridge.scripts[0]
+    assert script.startswith("on oneLine(t, maxLen)")
+    assert "my oneLine(msubject, 120)" in script and "my oneLine(address of eaRec, 80)" in script
+    # Recipients and attachments come first; an unreadable one sends nothing.
+    assert script.index('"To:"') < script.index('"Subject: "')
+    assert "if shown is not rcptCount or rcptCount is 0 then return \"NOT_CONFIRMED\"" in script
+    assert "if shown is not attCount then return \"NOT_CONFIRMED\"" in script
