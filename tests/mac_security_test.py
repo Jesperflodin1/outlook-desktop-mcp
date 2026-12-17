@@ -114,3 +114,45 @@ def test_bridge_errors_do_not_reveal_the_token(monkeypatch):
         run(applescript_bridge.AppleScriptBridge().run('return "x"'))
     assert "Can’t make" in str(err.value)
     assert _token() not in str(err.value)
+
+
+# --- plain-text bodies written to HTML `content` ----------------------------
+
+PLAIN = 'Hej <Anna> & "Bo"\nRad 2\r\nRad 3'
+AS_HTML = "<div>Hej &lt;Anna&gt; &amp; &quot;Bo&quot;<br>Rad 2<br>Rad 3</div>"
+
+
+@pytest.mark.parametrize("tool,kwargs", [
+    ("send_email", {"to": "a@b.se", "subject": "S"}),
+    ("save_draft", {"to": "a@b.se", "subject": "S"}),
+    ("create_event", {"subject": "S", "start": "2026-12-18T10:00", "end": "2026-12-18T11:00"}),
+    ("create_meeting", {"subject": "S", "start": "2026-12-18T10:00", "end": "2026-12-18T11:00",
+                        "required_attendees": "a@b.se", "send": False}),
+    ("update_event", {"entry_id": "5"}),
+    ("create_task", {"subject": "S"}),
+])
+def test_plain_text_bodies_become_html(fake, tool, kwargs):
+    bridge = fake("1" + DELIM + "S" + DELIM + "2026-12-18T10:00:00" + DELIM + "2026-12-18T11:00:00")
+    run(getattr(server_mac, tool)(body=PLAIN, **kwargs))
+    script = "\n".join(bridge.scripts)
+    assert f'"{AS_HTML}"' in script
+    assert "<Anna>" not in script and "Rad 2\\n" not in script
+
+
+def test_html_body_is_kept_as_given(fake):
+    bridge = fake("1")
+    run(server_mac.save_draft("a@b.se", "S", body="ignored", html_body="<p>Hi</p>"))
+    assert 'content:"<p>Hi</p>"' in bridge.scripts[0]
+    assert "ignored" not in bridge.scripts[0]
+
+
+def test_empty_body_stays_empty(fake):
+    bridge = fake("1")
+    run(server_mac.save_draft("a@b.se", "S", body=""))
+    assert 'content:""' in bridge.scripts[0]
+
+
+def test_reply_text_goes_in_as_html(fake):
+    bridge = fake("S" + DELIM + "77")
+    run(server_mac.reply_email("9", body=PLAIN, send=False))
+    assert AS_HTML + "<br>" in bridge.scripts[0]

@@ -45,8 +45,14 @@ def parse_iso(value: str, what: str = "date") -> datetime:
 
 
 def text_to_html(text: str) -> str:
-    """Turn plain text into a small HTML fragment with line breaks kept."""
-    return "<div>" + html.escape(text).replace("\r\n", "\n").replace("\n", "<br>") + "</div>"
+    """Turn plain text into a small HTML fragment with line breaks kept.
+
+    Outlook for Mac's `content` property is HTML for messages, events,
+    tasks and notes, so plain text written to it must go through here:
+    unconverted, it loses its line breaks and `<` is read as markup.
+    """
+    escaped = html.escape(text).replace("\r\n", "\n").replace("\r", "\n")
+    return "<div>" + escaped.replace("\n", "<br>") + "</div>"
 
 
 def escape(text: str) -> str:
