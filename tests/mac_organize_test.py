@@ -169,6 +169,8 @@ def test_delete_and_junk(fake):
     # first, also inside subfolders of Deleted Items.
     assert delete.index("deleted items of (account of m)") < delete.index("delete m")
     assert "set walkRef to container of walkRef" in delete
+    # Fail closed when the account's Deleted Items cannot be found.
+    assert delete.index("if trashId is missing value then error") < delete.index("delete m")
     # `junk mail` alone is the default account's folder.
     assert "set junkRef to junk mail of (account of m)" in junk and "move m to junkRef" in junk
 
@@ -183,7 +185,11 @@ def test_folder_tools_check_builtin_folders_by_id(fake, folder):
         assert "set end of builtinIds to id of (inbox of guardAcct)" in script
         assert "set end of builtinIds to id of (root folder of guardAcct)" in script
         assert f'error "Built-in folders cannot be {verb}"' in script
+        # Fail closed: no account (On My Computer) or no built-in IDs read.
+        assert "if guardAcct is missing value then error" in script
+        assert "if (count of builtinIds) is 0 then error" in script
     assert "deleted items of (account of f)" in bridge.scripts[1]
+    assert "if trashId is missing value then error" in bridge.scripts[1]
 
 
 def test_bulk_delete_refuses_items_in_deleted_items(fake):

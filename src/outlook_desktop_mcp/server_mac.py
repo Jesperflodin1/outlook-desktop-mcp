@@ -3137,19 +3137,20 @@ def _builtin_guard_lines(var: str, verb: str) -> str:
 
     _is_builtin_folder only knows the names in FOLDER_MAP; a built-in folder
     shown in another language ("Saapuneet") is found by name and must be
-    caught here, by ID.
+    caught here, by ID. Fails closed: a folder whose account or built-in
+    folders cannot be read (On My Computer has no account) is refused.
     """
     checks = "\n".join(
-        f"        try\n            set end of builtinIds to id of ({prop} of guardAcct)\n        end try"
+        f"    try\n        set end of builtinIds to id of ({prop} of guardAcct)\n    end try"
         for prop in _BUILTIN_FOLDER_PROPS)
-    return f'''set builtinIds to {{}}
-    try
-        set end of builtinIds to id of on my computer
-    end try
+    return f'''set guardAcct to missing value
     try
         set guardAcct to account of {var}
-{checks}
     end try
+    if guardAcct is missing value then error "Cannot tell whether this is a built-in folder (it has no account, e.g. On My Computer), so it is not {verb}. Do it in Outlook."
+    set builtinIds to {{}}
+{checks}
+    if (count of builtinIds) is 0 then error "Cannot read the built-in folders of this folder's account, so it is not {verb}. Do it in Outlook."
     if builtinIds contains (id of {var}) then error "Built-in folders cannot be {verb}"'''
 
 
@@ -3159,24 +3160,24 @@ def _trash_guard_lines(folder_expr: str, acct_expr: str, what: str) -> str:
 
     Outlook's delete moves an item to Deleted Items; on an item that is
     already there it removes it for good, which the delete tools promise
-    not to do.
+    not to do. Fails closed: when the account's Deleted Items cannot be
+    found (On My Computer has no account), nothing is deleted.
     """
     return f'''set trashId to missing value
     try
         set trashId to id of (deleted items of ({acct_expr}))
     end try
-    if trashId is not missing value then
-        set walkRef to {folder_expr}
-        repeat 50 times
-            if walkRef is missing value then exit repeat
-            if (id of walkRef) = trashId then error "{what} is already in Deleted Items, where deleting removes it permanently. Do that in Outlook if it is intended."
-            try
-                set walkRef to container of walkRef
-            on error
-                exit repeat
-            end try
-        end repeat
-    end if'''
+    if trashId is missing value then error "Cannot find the Deleted Items folder of {what.lower()}'s account (e.g. On My Computer), so it is not deleted. Delete it in Outlook."
+    set walkRef to {folder_expr}
+    repeat 50 times
+        if walkRef is missing value then exit repeat
+        if (id of walkRef) = trashId then error "{what} is already in Deleted Items, where deleting removes it permanently. Do that in Outlook if it is intended."
+        try
+            set walkRef to container of walkRef
+        on error
+            exit repeat
+        end try
+    end repeat'''
 
 
 def _junk_lines(item: str) -> str:
@@ -3256,8 +3257,9 @@ async def delete_folder(folder: str) -> str:
     """Delete a mail folder: it and its messages move to Deleted Items.
 
     Built-in folders cannot be deleted, and neither can a folder that is
-    already in Deleted Items (deleting it there would be permanent). Confirm
-    with the user first when the folder holds messages.
+    already in Deleted Items (deleting it there would be permanent) or one
+    in On My Computer, where that cannot be checked. Confirm with the user
+    first when the folder holds messages.
 
     Args:
         folder: The folder to delete (name or "Parent/Child" path).
@@ -3292,7 +3294,8 @@ async def delete_email(entry_id: str) -> str:
     """Delete an email: it moves to Deleted Items (not permanently deleted).
 
     An email that is already in Deleted Items is left there: deleting it
-    again would remove it permanently.
+    again would remove it permanently. So is an email in On My Computer,
+    where that cannot be checked.
 
     Args:
         entry_id: The numeric ID of the email.
