@@ -10,7 +10,9 @@ of the body. It answers for the whole folder in well under a second.
 
 The database is opened read-only. Its schema is Outlook's own and can
 change, so every failure returns None and the caller falls back to
-AppleScript.
+AppleScript. Each profile has its own database, and Outlook runs one of
+them: a result also names an anchor message (the folder's newest), which
+the caller must confirm through AppleScript before trusting the IDs.
 """
 import logging
 import os
@@ -18,6 +20,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote
 
 logger = logging.getLogger("outlook_desktop_mcp.outlook_db")
@@ -40,24 +43,32 @@ class MessageFilter:
     sender: str = ""
 
 
-def locate() -> Path | None:
-    """The Outlook.sqlite of the Outlook profile, or None.
+class Result(NamedTuple):
+    ids: list[int]
+    # The folder's newest message: its ID and local received time as
+    # AppleScript's ISO coercion writes it. Outlook must report the same
+    # for this ID, or the database belongs to another profile.
+    anchor_id: int
+    anchor_time: str
 
-    OUTLOOK_MCP_DB names the file instead; set it to "off" to never use the
-    database. With several profiles, "Main Profile" (Outlook's default) wins.
+
+def candidates() -> list[Path]:
+    """The Outlook.sqlite files that may belong to the running profile.
+
+    OUTLOOK_MCP_DB names the one file to use; "off" uses none. Otherwise
+    every profile's database, "Main Profile" (Outlook's default) first: the
+    caller keeps the first one whose anchor Outlook confirms.
     """
     override = os.environ.get("OUTLOOK_MCP_DB")
     if override is not None:
         path = Path(override).expanduser()
-        return path if override.strip() not in ("", "off") and path.is_file() else None
+        return [path] if override.strip() not in ("", "off") and path.is_file() else []
     try:
         found = sorted(p for p in PROFILES.iterdir() if (p / "Data" / "Outlook.sqlite").is_file())
     except OSError:
-        return None
-    if not found:
-        return None
-    main = [p for p in found if p.name == "Main Profile"]
-    return (main or found)[0] / "Data" / "Outlook.sqlite"
+        return []
+    found.sort(key=lambda p: p.name != "Main Profile")
+    return [p / "Data" / "Outlook.sqlite" for p in found]
 
 
 def _ci_contains(haystack, needle) -> bool:
@@ -66,12 +77,14 @@ def _ci_contains(haystack, needle) -> bool:
 
 
 def message_ids(db: Path, folder_id: int, folder_total: int, flt: MessageFilter,
-                limit: int) -> list[int] | None:
-    """IDs of the folder's messages matching `flt`, newest first.
+                limit: int) -> Result | None:
+    """IDs of the folder's messages matching `flt`, newest first, with the
+    anchor to confirm them by.
 
     folder_total is the folder's message count from AppleScript: when the
     database disagrees by more than 1 %, it is not the profile Outlook is
-    using (or is out of date) and None is returned.
+    using (or is out of date) and None is returned. A matching count does not
+    prove the profile; the anchor does.
     """
     try:
         con = sqlite3.connect(f"file:{quote(str(db))}?mode=ro", uri=True, timeout=5)
@@ -85,6 +98,12 @@ def message_ids(db: Path, folder_id: int, folder_total: int, flt: MessageFilter,
         if abs(n - folder_total) > max(100, folder_total // 100):
             logger.warning("Outlook's database has %s messages in folder %s, AppleScript %s; "
                            "not using it", n, folder_id, folder_total)
+            return None
+        anchor = con.execute(
+            "SELECT Record_RecordID, Message_TimeReceived FROM Mail WHERE Record_FolderID = ? "
+            "AND coalesce(Message_Hidden, 0) = 0 AND Message_TimeReceived IS NOT NULL "
+            "ORDER BY Message_TimeReceived DESC, Record_RecordID DESC LIMIT 1", (folder_id,)).fetchone()
+        if anchor is None:
             return None
         where = ["Record_FolderID = ?", "coalesce(Message_Hidden, 0) = 0"]
         args: list = [folder_id]
@@ -108,7 +127,9 @@ def message_ids(db: Path, folder_id: int, folder_total: int, flt: MessageFilter,
             args += [flt.sender, flt.sender]
         sql = (f"SELECT Record_RecordID FROM Mail WHERE {' AND '.join(where)} "
                "ORDER BY Message_TimeReceived DESC, Record_RecordID DESC LIMIT ?")
-        return [row[0] for row in con.execute(sql, (*args, limit))]
+        ids = [row[0] for row in con.execute(sql, (*args, limit))]
+        anchor_time = datetime.fromtimestamp(anchor[1]).isoformat(timespec="seconds")
+        return Result(ids, anchor[0], anchor_time)
     except sqlite3.Error as e:
         logger.warning("Query of Outlook's database failed, using AppleScript: %s", e)
         return None

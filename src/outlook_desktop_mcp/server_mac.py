@@ -804,18 +804,41 @@ end tell'''
     return _parse_message_records(await bridge.run(script))
 
 
+async def _anchor_confirmed(folder_id: int, anchor_id: int, anchor_time: str) -> bool:
+    """Whether Outlook has message `anchor_id` in this folder, received at
+    `anchor_time`: then the database is the running profile's."""
+    script = f'''tell application "Microsoft Outlook"
+    try
+        set am to message id {int(anchor_id)}
+        if (id of (folder of am)) is {int(folder_id)} and ((time received of am) {ISO}) is "{escape(anchor_time)}" then return "OK"
+    end try
+    return "MISMATCH"
+end tell'''
+    return (await bridge.run(script)).strip() == "OK"
+
+
 async def _large_folder_ids(folder: str, account: str, flt: MessageFilter,
                             limit: int) -> list[int] | None:
     """IDs matching `flt` in a folder above FILTER_FOLDER_LIMIT, newest first,
-    from Outlook's database. None for a smaller folder, or when the database
-    cannot be used: the caller then filters through AppleScript."""
-    db = outlook_db.locate()
-    if db is None:
+    from Outlook's database. None for a smaller folder, or when no database
+    can be used: the caller then filters through AppleScript.
+
+    Each profile has its own database, so the IDs are trusted only from a
+    database whose anchor message Outlook confirms (see outlook_db)."""
+    dbs = outlook_db.candidates()
+    if not dbs:
         return None
     fid, total = await _probe_folder(folder, account)
     if total <= FILTER_FOLDER_LIMIT:
         return None
-    return await asyncio.to_thread(outlook_db.message_ids, db, fid, total, flt, limit)
+    for db in dbs:
+        result = await asyncio.to_thread(outlook_db.message_ids, db, fid, total, flt, limit)
+        if result is None:
+            continue
+        if await _anchor_confirmed(fid, result.anchor_id, result.anchor_time):
+            return result.ids
+        logger.warning("Outlook's database %s is not the running profile's; not using it", db)
+    return None
 
 
 async def _query_messages(folder: str, count: int, conditions: list[str],

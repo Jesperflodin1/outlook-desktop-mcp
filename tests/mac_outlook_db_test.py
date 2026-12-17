@@ -44,13 +44,30 @@ def db(tmp_path, monkeypatch):
 
 
 def ids(db, flt, total=4, limit=10):
-    return outlook_db.message_ids(db, FOLDER, total, flt, limit)
+    result = outlook_db.message_ids(db, FOLDER, total, flt, limit)
+    return None if result is None else result.ids
 
 
-def test_locate_honours_the_override(db, monkeypatch):
-    assert outlook_db.locate() == db
+def test_candidates_honour_the_override(db, monkeypatch):
+    assert outlook_db.candidates() == [db]
     monkeypatch.setenv("OUTLOOK_MCP_DB", "off")
-    assert outlook_db.locate() is None
+    assert outlook_db.candidates() == []
+
+
+def test_candidates_list_every_profile_main_first(tmp_path, monkeypatch):
+    for name in ("Arbete", "Main Profile", "Ö-profil"):
+        (tmp_path / name / "Data").mkdir(parents=True)
+        (tmp_path / name / "Data" / "Outlook.sqlite").touch()
+    (tmp_path / "Tom").mkdir()  # no database
+    monkeypatch.delenv("OUTLOOK_MCP_DB")
+    monkeypatch.setattr(outlook_db, "PROFILES", tmp_path)
+    assert [p.parent.parent.name for p in outlook_db.candidates()] == ["Main Profile", "Arbete", "Ö-profil"]
+
+
+def test_result_names_the_folders_newest_message_as_anchor(db):
+    result = outlook_db.message_ids(db, FOLDER, 4, MessageFilter(text="saknas"), 10)
+    # Hidden message 4 is newer but not visible to AppleScript.
+    assert result == outlook_db.Result([], 1, "2026-12-17T09:00:00")
 
 
 @pytest.mark.parametrize("flt,expected", [
@@ -113,28 +130,53 @@ def record(mid, received="2026-12-17T09:00:00"):
 
 def test_large_folder_search_uses_the_database(db, fake, monkeypatch):
     monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
-    bridge = fake(f"{FOLDER}{DELIM}4", record(1) + record(3, "2026-11-01T09:00:00"))
+    bridge = fake(f"{FOLDER}{DELIM}4", "OK", record(1) + record(3, "2026-11-01T09:00:00"))
     result = json.loads(run(server_mac.search_emails("faktura", account="Arbete")))
-    probe, details = bridge.scripts
+    probe, anchor, details = bridge.scripts
     assert "set folderRef to inbox of folderRefAcct" in probe and "count of messages of folderRef" in probe
+    # The IDs are trusted only once Outlook confirms the anchor message.
+    assert "set am to message id 1" in anchor
+    assert f'(id of (folder of am)) is {FOLDER}' in anchor and 'is "2026-12-17T09:00:00"' in anchor
     assert "repeat with midRef in {1, 3}" in details and " whose " not in details
     assert [r["entry_id"] for r in result] == ["1", "3"]
 
 
 def test_large_folder_with_no_match_returns_empty(db, fake, monkeypatch):
     monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
-    bridge = fake(f"{FOLDER}{DELIM}4")
+    bridge = fake(f"{FOLDER}{DELIM}4", "OK")
     assert json.loads(run(server_mac.search_emails("saknas"))) == []
-    assert len(bridge.scripts) == 1  # the probe only
+    assert len(bridge.scripts) == 2  # the probe and the anchor check
 
 
 def test_read_email_subject_search_in_large_folder(db, fake, monkeypatch):
     monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
-    bridge = fake(f"{FOLDER}{DELIM}4", "")
+    bridge = fake(f"{FOLDER}{DELIM}4", "OK", "")
     run(server_mac.read_email(subject_search="Möte"))
-    assert "set m to message id 2" in bridge.scripts[1] and " whose " not in bridge.scripts[1]
-    fake(f"{FOLDER}{DELIM}4")
+    assert "set m to message id 2" in bridge.scripts[2] and " whose " not in bridge.scripts[2]
+    fake(f"{FOLDER}{DELIM}4", "OK")
     assert "No email found" in run(server_mac.read_email(subject_search="saknas"))
+
+
+def test_another_profiles_database_is_not_trusted(db, fake, monkeypatch):
+    # Same folder ID and a matching count, but Outlook does not have the
+    # anchor message there: the IDs would name unrelated messages.
+    monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
+    bridge = fake(f"{FOLDER}{DELIM}4", "MISMATCH", "")
+    run(server_mac.search_emails("faktura"))
+    assert len(bridge.scripts) == 3
+    assert "repeat with midRef" not in bridge.scripts[2]
+    assert "if filterTotal > 3 then error" in bridge.scripts[2]  # guarded AppleScript instead
+
+
+def test_the_running_profiles_database_is_found_among_several(db, tmp_path, fake, monkeypatch):
+    other = tmp_path / "other.sqlite"
+    other.write_bytes(db.read_bytes())
+    monkeypatch.setattr(outlook_db, "candidates", lambda: [other, db])
+    monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
+    bridge = fake(f"{FOLDER}{DELIM}4", "MISMATCH", "OK", record(1))
+    run(server_mac.search_emails("faktura"))
+    assert [x.count("set am to message id") for x in bridge.scripts] == [0, 1, 1, 0]
+    assert "repeat with midRef in {1, 3}" in bridge.scripts[3]
 
 
 def test_small_folder_keeps_the_whose_filter(db, fake):
