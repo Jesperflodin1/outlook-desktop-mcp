@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import stat
 
 from mcp.server.fastmcp import FastMCP
 
@@ -382,18 +383,49 @@ async def _ui_list_messages(bridge_obj, count: int = 10) -> list[dict]:
 
 MAX_ATTACHMENTS = 20
 MAX_ATTACHMENT_MB = _env_int("OUTLOOK_MCP_MAX_ATTACHMENT_MB", 25)
-_ATTACHMENT_NOTE = ("Emails with attachments are always saved as drafts. Let the user check "
-                    "the attachments (open_in_outlook shows the draft), then send it with "
-                    "send_draft.")
+_ATTACHMENT_NOTE = ("Emails with attachments are always saved as drafts. send_draft sends it "
+                    "only after the user confirms the recipients and attachments in a dialog "
+                    "Outlook shows; open_in_outlook shows the draft first if they want to check it.")
+CONFIRM_TIMEOUT = _env_int("OUTLOOK_MCP_CONFIRM_TIMEOUT", 300)
+
+
+# Not hidden by a flag, but app and system data (keychains, cookies,
+# Outlook's own database): never attached.
+_SYSTEM_DIRS = (Path.home() / "Library", Path("/Library"), Path("/System"))
+
+
+def _is_hidden(path: Path) -> bool:
+    """Whether a component of `path` is hidden: its name starts with ".",
+    it has the macOS hidden flag (/private, /usr...), or it is a system
+    folder. /Volumes is flagged hidden too but holds the user's drives."""
+    folded = str(path).casefold()
+    if any(folded == str(d).casefold() or folded.startswith(str(d).casefold() + "/")
+           for d in _SYSTEM_DIRS):
+        return True
+    for i, part in enumerate(path.parts[1:], start=1):
+        if part.startswith("."):
+            return True
+        partial = Path(*path.parts[:i + 1])
+        if str(partial).casefold() != "/volumes" and _has_hidden_flag(partial):
+            return True
+    return False
+
+
+def _has_hidden_flag(path: Path) -> bool:
+    try:
+        return bool(os.lstat(path).st_flags & stat.UF_HIDDEN)
+    except OSError:
+        return False
 
 
 def _attachment_files(paths) -> list[str]:
     """Check the files to attach and return their real absolute paths.
 
-    Any regular file may be attached, except hidden ones: a path with a
-    component starting with "." (such as ~/.ssh), before or after symlinks
-    are followed, is refused, as is a file over MAX_ATTACHMENT_MB. An email
-    with hidden instructions could otherwise make the model attach secrets.
+    Any regular file may be attached, except hidden ones (see _is_hidden),
+    judged on the path as given and after symlinks are followed, and files
+    over MAX_ATTACHMENT_MB. An email with hidden instructions could
+    otherwise make the model attach secrets. A draft with attachments is
+    sent only after the user confirms it (send_draft).
     """
     if not paths:
         return []
@@ -410,8 +442,9 @@ def _attachment_files(paths) -> list[str]:
             real = given.resolve(strict=True)
         except OSError:
             raise ValueError(f"Attachment not found: {raw}") from None
-        if any(part.startswith(".") for part in (*given.parts[1:], *real.parts[1:])):
-            raise ValueError(f"Hidden files and folders cannot be attached: {raw}")
+        if _is_hidden(given) or _is_hidden(real):
+            raise ValueError(f"Hidden files and folders, and ~/Library, /Library and /System, "
+                             f"cannot be attached: {raw}")
         if not real.is_file():
             raise ValueError(f"Not a regular file: {raw}")
         if real.stat().st_size > MAX_ATTACHMENT_MB * 1_048_576:
@@ -476,9 +509,9 @@ async def send_email(
         html_body: Optional. HTML-formatted body. When provided, it is used
             instead of body and Outlook renders the email as HTML.
         attachments: Optional. Absolute paths of files to attach. Hidden
-            files and folders (such as ~/.ssh) and files over 25 MB are
-            refused. With attachments the email is saved as a draft, not
-            sent: send it with send_draft once the user has checked it.
+            files and folders (such as ~/.ssh or ~/Library) and files over
+            25 MB are refused. With attachments the email is saved as a
+            draft, not sent: send_draft sends it once the user confirms.
 
     Returns:
         A confirmation message with subject and recipients, or an error.
@@ -525,8 +558,8 @@ async def save_draft(
         bcc: Optional. BCC recipients, separated by semicolons.
         html_body: Optional. HTML body; preferred over body when given.
         attachments: Optional. Absolute paths of files to attach. Hidden
-            files and folders (such as ~/.ssh) and files over 25 MB are
-            refused.
+            files and folders (such as ~/.ssh or ~/Library) and files over
+            25 MB are refused. send_draft sends it once the user confirms.
 
     Returns:
         JSON with status "draft_saved" and the draft's entry_id.
@@ -551,7 +584,10 @@ async def send_draft(entry_id: str) -> str:
     """Send a message that is saved as a draft.
 
     Works for drafts made by save_draft, or by reply_email / forward_email
-    with send=false, and for drafts the user wrote in Outlook.
+    with send=false, and for drafts the user wrote in Outlook. A draft with
+    attachments is sent only after the user confirms it: Outlook shows a
+    dialog with the recipients and attachment names, and nothing is sent if
+    they cancel or do not answer within 5 minutes.
 
     Args:
         entry_id: The numeric ID of the draft (from save_draft, or from
@@ -564,15 +600,44 @@ async def send_draft(entry_id: str) -> str:
         eid = validate_id(entry_id)
     except ValueError as e:
         return _error(str(e))
+    # The dialog text is built from AppleScript variables, never from the
+    # script source, so a subject or file name cannot inject AppleScript.
     script = f'''tell application "Microsoft Outlook"
     set m to message id {eid}
     set msubject to subject of m
+    set attCount to count of attachments of m
+    if attCount > 0 then
+        set prompt to "Send this email with " & attCount & " attachment(s)?" & return & return & "Subject: " & msubject & return
+        set prompt to prompt & "To:"
+        repeat with r in (recipients of m)
+            try
+                set eaRec to email address of r
+                set prompt to prompt & " " & (address of eaRec)
+            end try
+        end repeat
+        set prompt to prompt & return & "Attachments:"
+        repeat with a in (attachments of m)
+            try
+                set prompt to prompt & return & "  " & (name of a)
+            end try
+        end repeat
+        activate
+        try
+            set answer to display dialog prompt buttons {{"Cancel", "Send"}} default button "Cancel" cancel button "Cancel" with title "Outlook MCP: send with attachments?" with icon caution giving up after {CONFIRM_TIMEOUT}
+        on error
+            return "NOT_CONFIRMED"
+        end try
+        if gave up of answer or button returned of answer is not "Send" then return "NOT_CONFIRMED"
+    end if
     send m
-    return msubject
+    return "SENT{DELIM}" & msubject
 end tell'''
     try:
-        subject = await bridge.run(script)
-        return f"Draft sent: '{subject}'"
+        raw = await bridge.run(script, timeout=CONFIRM_TIMEOUT + 60)
+        if raw.strip() == "NOT_CONFIRMED":
+            return _error("Not sent: the user did not confirm sending this draft with its "
+                          "attachments. It is still in Drafts.")
+        return f"Draft sent: '{raw.partition(DELIM)[2]}'"
     except Exception as e:
         return f"Error sending draft: {e}"
 
@@ -1341,9 +1406,9 @@ async def reply_email(
             If false (default), reply only to the sender.
         send: If true (default), send immediately. If false, save as draft.
         attachments: Optional. Absolute paths of files to attach. Hidden
-            files and folders (such as ~/.ssh) and files over 25 MB are
-            refused. With attachments the reply is saved as a draft, not
-            sent: send it with send_draft once the user has checked it.
+            files and folders (such as ~/.ssh or ~/Library) and files over
+            25 MB are refused. With attachments the reply is saved as a
+            draft, not sent: send_draft sends it once the user confirms.
 
     Returns:
         Confirmation (and the draft's entry_id when send=false), or an error.
@@ -1402,9 +1467,9 @@ async def forward_email(
         cc: Optional. CC recipients, separated by semicolons.
         send: If true (default), send immediately. If false, save as draft.
         attachments: Optional. Absolute paths of files to attach. Hidden
-            files and folders (such as ~/.ssh) and files over 25 MB are
-            refused. With attachments the forward is saved as a draft, not
-            sent: send it with send_draft once the user has checked it.
+            files and folders (such as ~/.ssh or ~/Library) and files over
+            25 MB are refused. With attachments the forward is saved as a
+            draft, not sent: send_draft sends it once the user confirms.
 
     Returns:
         Confirmation (and the draft's entry_id when send=false), or an error.
@@ -2128,6 +2193,75 @@ def _event_props(subject: str, start: str, end: str, location: str, body: str,
     return props
 
 
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_DAY_NAMES = {**{d[:3]: d for d in _WEEKDAYS}, **{d: d for d in _WEEKDAYS},
+              "mån": "monday", "tis": "tuesday", "ons": "wednesday", "tor": "thursday",
+              "fre": "friday", "lör": "saturday", "sön": "sunday"}
+_RECURRENCES = ("daily", "weekly", "weekdays", "monthly", "yearly")
+
+
+def _recurrence_lines(var: str, start: str, recurrence: str, interval: int, days: str,
+                      until: str, count: int) -> tuple[str, str, str]:
+    """(prelude, lines, description) making the event in `var` repeat.
+
+    Outlook needs the whole pattern in one record: its type, interval,
+    start date and an end ("end data": none, a date or a number of times).
+    """
+    kind = recurrence.lower().strip()
+    if not kind:
+        return "", "", ""
+    if kind not in _RECURRENCES:
+        raise ValueError(f"recurrence must be one of: {', '.join(_RECURRENCES)}")
+    interval = int(interval or 1)
+    if not 1 <= interval <= 99:
+        raise ValueError("recurrence_interval must be 1 to 99")
+    if until and count:
+        raise ValueError("Give recurrence_until or recurrence_count, not both")
+    first = parse_iso(start, "start")
+    prelude = date_component_lines("recStart", first.replace(hour=0, minute=0, second=0)) + "\n"
+    if until:
+        until_dt = parse_iso(until, "recurrence_until").replace(hour=23, minute=59, second=59)
+        if until_dt < first:
+            raise ValueError("recurrence_until must not be before start")
+        prelude += date_component_lines("recUntil", until_dt) + "\n"
+        end_data, ends = "{end type:end date type, data:recUntil}", f" until {until_dt.date()}"
+    elif count:
+        if not 1 <= int(count) <= 999:
+            raise ValueError("recurrence_count must be 1 to 999")
+        end_data, ends = f"{{end type:end numbered type, data:{int(count)}}}", f", {int(count)} times"
+    else:
+        end_data, ends = "{end type:no end type}", ", no end"
+    pattern = [f"occurrence interval:{interval}", "start date:recStart", f"end date:{end_data}"]
+    every = f"every {interval} " if interval > 1 else "every "
+    if kind == "daily":
+        pattern.insert(0, "recurrence type:daily")
+        text = every + ("days" if interval > 1 else "day")
+    elif kind in ("weekly", "weekdays"):
+        if kind == "weekdays":
+            chosen = set(_WEEKDAYS[:5])
+        elif days.strip():
+            chosen = set()
+            for token in re.split(r"[\s,;]+", days.strip().lower()):
+                if token not in _DAY_NAMES:
+                    raise ValueError(f"Unknown day in recurrence_days: {token}")
+                chosen.add(_DAY_NAMES[token])
+        else:
+            chosen = {_WEEKDAYS[first.weekday()]}
+        flags = ", ".join(f"{d}:{'true' if d in chosen else 'false'}" for d in _WEEKDAYS)
+        pattern[:0] = ["recurrence type:weekly", f"days of week:{{{flags}}}"]
+        text = (every + ("weeks" if interval > 1 else "week") + " on "
+                + ", ".join(d for d in _WEEKDAYS if d in chosen))
+    elif kind == "monthly":
+        pattern[:0] = ["recurrence type:absolute monthly", f"day of month:{first.day}"]
+        text = every + ("months" if interval > 1 else "month") + f" on day {first.day}"
+    else:
+        pattern[:0] = ["recurrence type:absolute yearly", f"day of month:{first.day}",
+                       f"month number:{first.month}"]
+        text = every + ("years" if interval > 1 else "year") + f" on {first.strftime('%d %B')}"
+    lines = f"    set recurrence of {var} to {{{', '.join(pattern)}}}\n"
+    return prelude, lines, text + ends
+
+
 def _make_event_line(props: str, calendar: str) -> str:
     if calendar:
         return (f"{calendar_lines('calRef', calendar)}\n"
@@ -2145,6 +2279,11 @@ async def create_event(
     all_day: bool = False,
     reminder_minutes: int = 15,
     calendar: str = "",
+    recurrence: str = "",
+    recurrence_interval: int = 1,
+    recurrence_days: str = "",
+    recurrence_until: str = "",
+    recurrence_count: int = 0,
 ) -> str:
     """Create a personal calendar appointment (no attendees).
 
@@ -2165,18 +2304,31 @@ async def create_event(
             Default 15. Set to 0 to disable reminder.
         calendar: Optional. Calendar id or name from list_calendars.
             Default: the default calendar.
+        recurrence: Optional. Make it repeat: "daily", "weekly", "weekdays"
+            (Monday to Friday), "monthly" (on the start's day of the month)
+            or "yearly". Default: no repeat.
+        recurrence_interval: Repeat every N days/weeks/months/years.
+            Default 1.
+        recurrence_days: For "weekly": the days, e.g. "mon, wed" (English
+            or Swedish abbreviations). Default: the start's weekday.
+        recurrence_until: Optional. The last date (ISO 8601) it can occur.
+        recurrence_count: Optional. How many times it occurs. Without
+            recurrence_until or recurrence_count it repeats with no end.
 
     Returns:
         JSON with the new event's entry_id, subject, start and end.
     """
     try:
         props = _event_props(subject, start, end, location, body, all_day, reminder_minutes)
+        rec_prelude, rec_lines, rec_text = _recurrence_lines(
+            "newEvt", start, recurrence, recurrence_interval, recurrence_days,
+            recurrence_until, recurrence_count)
     except ValueError as e:
         return _error(str(e))
 
-    script = f'''tell application "Microsoft Outlook"
+    script = f'''{rec_prelude}tell application "Microsoft Outlook"
     {_make_event_line(props, calendar)}
-    return (id of newEvt as text) & "{DELIM}" & (subject of newEvt) & "{DELIM}" & ((start time of newEvt) {ISO}) & "{DELIM}" & ((end time of newEvt) {ISO})
+{rec_lines}    return (id of newEvt as text) & "{DELIM}" & (subject of newEvt) & "{DELIM}" & ((start time of newEvt) {ISO}) & "{DELIM}" & ((end time of newEvt) {ISO})
 end tell'''
 
     try:
@@ -2189,6 +2341,8 @@ end tell'''
             "start": parts[2].strip() if len(parts) > 2 else start,
             "end": parts[3].strip() if len(parts) > 3 else end,
         }
+        if rec_text:
+            result["recurrence"] = rec_text
         return json.dumps(result, indent=2, default=str)
     except Exception as e:
         return f"Error creating event: {e}"
@@ -2206,6 +2360,11 @@ async def create_meeting(
     send: bool = True,
     reminder_minutes: int = 15,
     calendar: str = "",
+    recurrence: str = "",
+    recurrence_interval: int = 1,
+    recurrence_days: str = "",
+    recurrence_until: str = "",
+    recurrence_count: int = 0,
 ) -> str:
     """Create a meeting and send invitations to attendees.
 
@@ -2228,6 +2387,17 @@ async def create_meeting(
             0 for none.
         calendar: Optional. Calendar id or name from list_calendars.
 
+        recurrence: Optional. Make it repeat: "daily", "weekly", "weekdays"
+            (Monday to Friday), "monthly" (on the start's day of the month)
+            or "yearly". Default: no repeat.
+        recurrence_interval: Repeat every N days/weeks/months/years.
+            Default 1.
+        recurrence_days: For "weekly": the days, e.g. "mon, wed" (English
+            or Swedish abbreviations). Default: the start's weekday.
+        recurrence_until: Optional. The last date (ISO 8601) it can occur.
+        recurrence_count: Optional. How many times it occurs. Without
+            recurrence_until or recurrence_count it repeats with no end.
+
     Returns:
         JSON with the meeting's entry_id and whether invitations were sent.
     """
@@ -2235,15 +2405,18 @@ async def create_meeting(
         return _error("At least one required attendee is needed")
     try:
         props = _event_props(subject, start, end, location, body, False, reminder_minutes)
+        rec_prelude, rec_lines, rec_text = _recurrence_lines(
+            "newEvt", start, recurrence, recurrence_interval, recurrence_days,
+            recurrence_until, recurrence_count)
     except ValueError as e:
         return _error(str(e))
 
     attendees = (_recipient_lines("newEvt", required_attendees, "required attendee")
                  + _recipient_lines("newEvt", optional_attendees, "optional attendee"))
     send_line = "    send meeting newEvt\n" if send else ""
-    script = f'''tell application "Microsoft Outlook"
+    script = f'''{rec_prelude}tell application "Microsoft Outlook"
     {_make_event_line(props, calendar)}
-{attendees}{send_line}    return (id of newEvt as text)
+{rec_lines}{attendees}{send_line}    return (id of newEvt as text)
 end tell'''
 
     try:
@@ -2254,6 +2427,7 @@ end tell'''
             "subject": subject,
             "required_attendees": required_attendees,
             "optional_attendees": optional_attendees,
+            **({"recurrence": rec_text} if rec_text else {}),
         }, indent=2)
     except Exception as e:
         return f"Error creating meeting: {e}"
@@ -3097,14 +3271,19 @@ async def get_email_headers(entry_id: str, include_raw: bool = False) -> str:
     try
         set mheaders to headers of m
     end try
-    return (subject of m) & "{DELIM}" & mheaders
+    set acctEmail to ""
+    try
+        set acctEmail to email address of (account of m)
+    end try
+    return (subject of m) & "{DELIM}" & acctEmail & "{DELIM}" & mheaders
 end tell'''
     try:
-        subject, _, raw = (await bridge.run(script)).partition(DELIM)
+        subject, _, rest = (await bridge.run(script)).partition(DELIM)
+        account_email, _, raw = rest.partition(DELIM)
         if not raw.strip():
             return _error("Outlook has no headers for this email (a draft, or not downloaded yet)")
         result = {"entry_id": str(eid), "subject": html.unescape(_clean(subject))}
-        result.update(mail_headers.analyse(raw))
+        result.update(mail_headers.analyse(raw, account_email.strip().rpartition("@")[2]))
         if include_raw:
             result["raw"] = raw[:20000]
         return json.dumps(result, indent=2, ensure_ascii=False)

@@ -34,7 +34,9 @@ def run(coro):
 
 
 @pytest.fixture
-def files(tmp_path):
+def files(tmp_path, monkeypatch):
+    # pytest's tmp_path lies below /private, which macOS flags hidden.
+    monkeypatch.setattr(server_mac, "_has_hidden_flag", lambda path: False)
     (tmp_path / "rapport.pdf").write_bytes(b"%PDF")
     (tmp_path / ".hemlig").mkdir()
     (tmp_path / ".hemlig" / "id_rsa").write_text("key")
@@ -66,6 +68,16 @@ def test_relative_paths_and_big_files_are_refused(files, monkeypatch):
     monkeypatch.setattr(server_mac, "MAX_ATTACHMENT_MB", 0)
     with pytest.raises(ValueError, match="over 0 MB"):
         server_mac._attachment_files([str(files / "rapport.pdf")])
+
+
+def test_macos_hidden_and_system_folders():
+    from pathlib import Path
+    assert server_mac._is_hidden(Path("/private/etc/hosts"))  # flagged hidden
+    assert server_mac._is_hidden(Path.home() / "Library" / "Keychains" / "x.db")
+    assert server_mac._is_hidden(Path(str(Path.home()).upper()) / "LIBRARY" / "Cookies")
+    assert server_mac._is_hidden(Path("/System/Library/x"))
+    assert not server_mac._is_hidden(Path("/Volumes/USB/rapport.pdf"))  # the user's drives
+    assert not server_mac._is_hidden(Path.home() / "Documents" / "rapport.pdf")
 
 
 def test_too_many_attachments(files):
@@ -125,15 +137,19 @@ def test_open_in_outlook(fake, item_type, ref):
 
 # --- headers -------------------------------------------------------------------------------
 
-GOOD = """Received: from mail.x.se (mail.x.se [1.2.3.4]) by EX1.outlook.com with ESMTPS; Wed, 17 Dec 2026 09:00:00 +0000
-Received: from internal.x.se by mail.x.se; Wed, 17 Dec 2026 08:59:59 +0000
-Authentication-Results: spf=pass (sender IP is 1.2.3.4) smtp.mailfrom=x.se; dkim=pass
- (signature was verified) header.d=x.se;dmarc=pass action=none header.from=x.se;compauth=pass reason=100
-X-Forefront-Antispam-Report: CIP:1.2.3.4;CTRY:SE;SFV:NSPM;SCL:1;
-From: Åsa <asa@x.se>
-Reply-To: asa@x.se
-Subject: Hej
-"""
+# Exchange Online order: internal hops at the top, the edge's verdict, then
+# the hop where the mail arrived from outside, then the sender's own hops.
+GOOD = """Received: from AM0PR02CA0001.eurprd02.prod.outlook.com by DB9PR02MB1.eurprd02.prod.outlook.com; Wed, 17 Dec 2026 09:00:02 +0000\r\
+Received: from AM2PEPF0001.eurprd05.prod.outlook.com by AM0PR02CA0001.outlook.office365.com; Wed, 17 Dec 2026 09:00:01 +0000\r\
+Authentication-Results: spf=pass (sender IP is 1.2.3.4) smtp.mailfrom=x.se; dkim=pass\r\
+ (signature was verified) header.d=x.se;dmarc=pass action=none header.from=x.se;compauth=pass reason=100\r\
+Received: from mail.x.se (1.2.3.4) by AM2PEPF0001.mail.protection.outlook.com; Wed, 17 Dec 2026 09:00:00 +0000\r\
+Received: from internal.x.se by mail.x.se; Wed, 17 Dec 2026 08:59:59 +0000\r\
+From: Åsa <asa@x.se>\r\
+Reply-To: asa@x.se\r\
+Subject: Hej\r\
+X-MS-Exchange-Organization-SCL: 1\r\
+X-Forefront-Antispam-Report: CIP:1.2.3.4;CTRY:SE;SFV:NSPM;SCL:1;\r"""
 
 SPOOF = """Authentication-Results: spf=fail smtp.mailfrom=evil.example; dkim=none (message not signed)
  header.d=none;dmarc=fail action=quarantine header.from=bank.se;compauth=fail reason=000
@@ -142,13 +158,22 @@ From: "support@bank.se" <alerts@evil.example>
 Reply-To: help@other.example
 """
 
+# The receiving server added no verdict; the sender added a "pass" below
+# the hop where the mail arrived.
+FORGED = """Received: from mail.evil.example by mx.region.se; Wed, 17 Dec 2026 09:00:00 +0000
+Received: from inside.evil.example by mail.evil.example; Wed, 17 Dec 2026 08:59:00 +0000
+Authentication-Results: spf=pass; dkim=pass; dmarc=pass header.from=bank.se
+From: Bank <info@bank.se>
+"""
+
 
 def test_genuine_headers():
     r = mail_headers.analyse(GOOD)
-    assert r["authentication"]["spf"] == "pass" and r["authentication"]["dkim"] == ["pass"]
-    assert (r["authentication"]["dmarc"], r["authentication"]["compauth"]) == ("pass", "pass")
+    a = r["authentication"]
+    assert a["verified"] and a["spf"] == "pass" and a["dkim"] == ["pass"]
+    assert (a["dmarc"], a["compauth"]) == ("pass", "pass")
     assert r["spam"] == {"scl": 1, "filter_verdict": "NSPM", "connecting_ip": "1.2.3.4"}
-    assert r["route"][0] == {"from": "mail.x.se", "by": "EX1.outlook.com", "date": "Wed, 17 Dec 2026 09:00:00 +0000"}
+    assert r["route"][2]["from"] == "mail.x.se" and r["route"][2]["by"] == "AM2PEPF0001.mail.protection.outlook.com"
     assert r["warnings"] == []
 
 
@@ -159,14 +184,59 @@ def test_spoofed_headers_warn():
         assert text in warnings
 
 
+def test_a_verdict_below_the_entry_hop_is_unverified():
+    r = mail_headers.analyse(FORGED)
+    assert r["authentication"]["verified"] is False
+    assert "may be forged" in r["warnings"][0]
+
+
+def test_the_accounts_own_authserv_id_is_trusted():
+    icloud = ("Received: by p45-mailgateway-smtp-1\n"
+              "Received: from mail.x.se by p00-icloudmta.localdomain\n"
+              "Authentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=x.se\n"
+              "Authentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=x.se\n"
+              "From: a@x.se\n")
+    assert mail_headers.analyse(icloud, "me.com")["authentication"]["verified"]
+    assert not mail_headers.analyse(icloud.replace("icloud.com", "evil.example"), "me.com")["authentication"]["verified"]
+
+
+def test_results_are_read_per_rfc_8601():
+    # A "spf=pass" inside a comment or a quoted string is no result.
+    found = mail_headers.parse_auth_results(
+        'mx.x.se; spf=fail (looks like spf=pass) smtp.mailfrom=a; dkim=none reason="dkim=pass"')
+    assert found == {"spf": ["fail"], "dkim": ["none"]}
+    r = mail_headers.analyse("Authentication-Results: spf=pass; spf=fail\nFrom: a@b.se\n")
+    assert r["authentication"]["spf"] == "fail"  # the worst of conflicting results
+    assert any("Conflicting SPF" in w for w in r["warnings"])
+
+
 def test_missing_authentication_results_is_a_warning():
     assert "No Authentication-Results" in mail_headers.analyse("From: a@b.se\n")["warnings"][0]
 
 
 def test_get_email_headers(fake):
-    bridge = fake("Hej" + DELIM + GOOD)
+    bridge = fake("Hej" + DELIM + "me@x.se" + DELIM + GOOD)
     result = json.loads(run(server_mac.get_email_headers("5")))
     assert result["subject"] == "Hej" and "raw" not in result
     assert "set mheaders to headers of m" in bridge.scripts[0]
-    fake("Utkast" + DELIM)
+    fake("Utkast" + DELIM + DELIM)
     assert "no headers" in run(server_mac.get_email_headers("5"))
+
+
+# --- send_draft asks the user before sending attachments -------------------------------
+
+def test_send_draft_confirms_attachments_with_the_user(fake):
+    bridge = fake("SENT" + DELIM + "Rapport")
+    assert "Draft sent: 'Rapport'" in run(server_mac.send_draft("9"))
+    script = bridge.scripts[0]
+    assert "if attCount > 0 then" in script and "display dialog prompt" in script
+    assert 'cancel button "Cancel"' in script and 'default button "Cancel"' in script
+    assert script.index("display dialog") < script.index("    send m")
+    # The dialog text is built from variables, never from the subject.
+    assert "Rapport" not in script
+
+
+def test_send_draft_not_confirmed(fake):
+    fake("NOT_CONFIRMED")
+    result = run(server_mac.send_draft("9"))
+    assert "Not sent" in result and "still in Drafts" in result

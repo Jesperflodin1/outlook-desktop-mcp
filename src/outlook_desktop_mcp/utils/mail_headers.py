@@ -1,29 +1,112 @@
 """Read an email's headers for where it came from and whether it is genuine.
 
 The receiving server records its verdicts in Authentication-Results (SPF,
-DKIM, DMARC; Microsoft adds compauth), Received-SPF and, at Microsoft,
-X-Forefront-Antispam-Report and X-MS-Exchange-Organization-SCL. The
-Received lines trace the servers the email passed through, newest first.
+DKIM, DMARC; Microsoft adds compauth) and, at Microsoft, the spam score in
+X-MS-Exchange-Organization-SCL and X-Forefront-Antispam-Report. Received
+lines trace the servers the email passed through, newest first.
 
-All of this is text the sender's servers could also have written. Only the
-headers added by the user's own mail system are trustworthy, which is why
-the first (topmost) Authentication-Results is the one used.
+Any header could also have been written by the sender. A verdict counts
+as verified when the user's own mail system wrote it:
+- it appears before the first Received line added by a server outside the
+  organisation of the receiving servers (each server adds its headers at
+  the top), or
+- its authserv-id belongs to the provider of the user's account: RFC 8601
+  has receivers delete incoming Authentication-Results that carry their
+  own authserv-id, so such a header cannot come from outside.
+Other verdicts are reported as unverified.
 """
 import re
 from email.utils import getaddresses, parseaddr
 
-from outlook_desktop_mcp.utils.links import parse_headers
-
-_VERDICT = r"(?:^|[\s;])({name})\s*=\s*([A-Za-z]+)"
-_BAD = {"fail", "softfail", "permerror", "temperror", "none", "neutral"}
-
-
-def _domain(address: str) -> str:
-    return parseaddr(address)[1].rpartition("@")[2].lower()
+_METHODS = ("spf", "dkim", "dmarc", "compauth")
+# Worst first: with conflicting results for a method, the worst is reported.
+_RANK = ["fail", "permerror", "temperror", "softfail", "none", "neutral", "policy",
+         "bestguesspass", "pass"]
+_BAD = {"fail", "permerror", "temperror", "softfail", "none", "neutral"}
 
 
-def _verdicts(text: str, name: str) -> list[str]:
-    return [m.group(2).lower() for m in re.finditer(_VERDICT.format(name=name), text, re.I)]
+def ordered_headers(raw: str) -> list[tuple[str, str]]:
+    """Unfold RFC 5322 headers into [(lower-case name, value)] in order."""
+    out: list[tuple[str, str]] = []
+    # Outlook for Mac separates header lines with a bare CR.
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if not line.strip():
+            if out:
+                break  # the blank line ending the header block
+            continue
+        if line[0] in " \t" and out:
+            out[-1] = (out[-1][0], out[-1][1] + " " + line.strip())
+        elif ":" in line:
+            name, _, value = line.partition(":")
+            if name.strip() and " " not in name.strip():
+                out.append((name.strip().lower(), value.strip()))
+    return out
+
+
+# A provider's servers use several domains (Exchange Online passes mail
+# between outlook.com and office365.com hosts): each family is one
+# organisation.
+_FAMILIES = {
+    "microsoft": ("outlook.com", "office365.com", "office.com", "exchangelabs.com",
+                  "microsoft.com", "hotmail.com", "live.com"),
+    "google": ("google.com", "gmail.com", "googlemail.com", "1e100.net"),
+    "apple": ("icloud.com", "me.com", "mac.com", "apple.com"),
+}
+_INTERNAL = (".localdomain", ".local", ".internal", ".lan", ".localhost")
+
+
+def _org(host: str) -> str:
+    """The organisation a receiving host belongs to; "" when unknown (an IP
+    literal or no host), which never ends the user's own block."""
+    host = host.lower().rstrip(".").strip("[]")
+    if (not host or "." not in host or host.endswith(_INTERNAL)
+            or re.fullmatch(r"[0-9a-f:.]+", host)):
+        return ""  # an IP literal or an internal name
+    for family, domains in _FAMILIES.items():
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return family
+    labels = host.split(".")
+    return ".".join(labels[-2:]) if len(labels) >= 2 else host
+
+
+def _by_host(received: str) -> str:
+    m = re.search(r"\bby\s+([^\s;()]+)", received, re.I)
+    return m.group(1) if m else ""
+
+
+def _strip_comments(text: str) -> str:
+    """Remove RFC 5322 comments (nested parentheses) and quoted strings."""
+    text = re.sub(r'"(?:[^"\\]|\\.)*"', '""', text)
+    out, depth, escaped = [], 0, False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and depth:
+            escaped = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        elif not depth:
+            out.append(ch)
+    return "".join(out)
+
+
+def parse_auth_results(value: str) -> dict[str, list[str]]:
+    """{method: [results]} of one Authentication-Results value (RFC 8601):
+    a method=result pair counts only at the start of a ;-separated segment,
+    after comments and quoted strings are removed."""
+    found: dict[str, list[str]] = {}
+    for segment in _strip_comments(value).split(";"):
+        m = re.match(r"\s*([a-z][a-z0-9_-]*)\s*=\s*([a-z]+)", segment, re.I)
+        if m and m.group(1).lower() in _METHODS:
+            found.setdefault(m.group(1).lower(), []).append(m.group(2).lower())
+    return found
+
+
+def _worst(results: list[str]) -> str:
+    return min(results, key=lambda r: _RANK.index(r) if r in _RANK else 4) if results else ""
 
 
 def _hops(received: list[str]) -> list[dict]:
@@ -37,16 +120,76 @@ def _hops(received: list[str]) -> list[dict]:
     return hops
 
 
-def analyse(raw: str) -> dict:
+def _domain(address: str) -> str:
+    return parseaddr(address)[1].rpartition("@")[2].lower()
+
+
+def _authserv_org(value: str) -> str:
+    head = _strip_comments(value).split(";", 1)[0].strip()
+    return "" if "=" in head else _org(head.split()[0] if head else "")
+
+
+def analyse(raw: str, account_domain: str = "") -> dict:
     """The authentication verdicts, route, spam score and warnings of an
-    email's raw headers."""
-    h = parse_headers(raw)
+    email's raw headers. account_domain is the domain of the account that
+    received it, used to recognise its provider's authserv-id."""
+    headers = ordered_headers(raw)
+    receiver = _org(account_domain) if account_domain else ""
 
     def first(name: str) -> str:
-        return (h.get(name) or [""])[0]
+        return next((v for n, v in headers if n == name), "")
+
+    received = [v for n, v in headers if n == "received"]
+    org = next((o for o in (_org(_by_host(v)) for v in received) if o), "")
+
+    # Split the headers where the email entered the organisation: at the
+    # first Received line whose receiving host lies outside it.
+    own, foreign = [], []
+    inside = bool(org)
+    for name, value in headers:
+        if name == "received" and inside and _org(_by_host(value)) not in ("", org):
+            inside = False
+        (own if inside else foreign).append((name, value))
+
+    def collect(block, trusted_only=False):
+        results: dict[str, list[str]] = {}
+        for name, value in block:
+            if name != "authentication-results":
+                continue
+            if trusted_only and not (receiver and _authserv_org(value) == receiver):
+                continue
+            for method, found in parse_auth_results(value).items():
+                results.setdefault(method, []).extend(found)
+        return results
+
+    verified = collect(own)
+    for method, found in collect(foreign, trusted_only=True).items():
+        verified.setdefault(method, []).extend(found)
+    results = verified or collect(foreign)
+    auth = {
+        "verified": bool(verified),
+        "spf": _worst(results.get("spf", [])),
+        "dkim": results.get("dkim", []),
+        "dmarc": _worst(results.get("dmarc", [])),
+        "compauth": _worst(results.get("compauth", [])),
+    }
+
+    # Exchange's header firewall removes X-MS-Exchange-Organization-*
+    # headers from mail arriving from outside, so its SCL is Exchange's own
+    # wherever it stands. The Forefront report is informational.
+    spam: dict = {}
+    scl = first("x-ms-exchange-organization-scl")
+    forefront = first("x-forefront-antispam-report")
+    if not scl and (m := re.search(r"\bSCL:(-?\d+)", forefront)):
+        scl = m.group(1)
+    if scl:
+        spam["scl"] = int(scl) if scl.strip().lstrip("-").isdigit() else scl
+    if m := re.search(r"\bSFV:([A-Z]+)", forefront):
+        spam["filter_verdict"] = m.group(1)
+    if m := re.search(r"\bCIP:([0-9a-fA-F.:]+)", forefront):
+        spam["connecting_ip"] = m.group(1)
 
     sender = first("from")
-    auth = first("authentication-results")
     result = {
         "from": sender,
         "reply_to": first("reply-to"),
@@ -54,50 +197,35 @@ def analyse(raw: str) -> dict:
         "to": first("to"),
         "date": first("date"),
         "message_id": first("message-id"),
-        "authentication": {
-            "spf": (_verdicts(auth, "spf") or [""])[0],
-            "dkim": _verdicts(auth, "dkim"),
-            "dmarc": (_verdicts(auth, "dmarc") or [""])[0],
-            "compauth": (_verdicts(auth, "compauth") or [""])[0],
-            "received_spf": first("received-spf").split(" ", 1)[0].lower(),
-            "results_header": auth,
-        },
-        "spam": {},
-        "route": _hops(h.get("received", [])),
+        "authentication": auth,
+        "spam": spam,
+        "route": _hops(received),
     }
-    scl = first("x-ms-exchange-organization-scl")
-    forefront = first("x-forefront-antispam-report")
-    if not scl and (m := re.search(r"\bSCL:(-?\d+)", forefront)):
-        scl = m.group(1)
-    if scl:
-        result["spam"]["scl"] = int(scl) if scl.lstrip("-").isdigit() else scl
-    if m := re.search(r"\bSFV:([A-Z]+)", forefront):
-        result["spam"]["filter_verdict"] = m.group(1)
-    if m := re.search(r"\bCIP:([0-9a-fA-F.:]+)", forefront):
-        result["spam"]["connecting_ip"] = m.group(1)
-    if first("x-spam-status"):
-        result["spam"]["x_spam_status"] = first("x-spam-status")
 
     warnings = []
-    a = result["authentication"]
-    for name in ("spf", "dmarc", "compauth"):
-        if a[name] in _BAD:
-            warnings.append(f"{name.upper()} {a[name]}")
-    if a["dkim"] and all(v in _BAD for v in a["dkim"]):
-        warnings.append(f"DKIM {a['dkim'][0]}")
-    if not auth:
+    if not results:
         warnings.append("No Authentication-Results header: the receiving server's verdict is unknown")
+    elif not verified:
+        warnings.append("The Authentication-Results header was not added by your mail system "
+                        "and may be forged: its verdicts are unverified")
+    for method in ("spf", "dmarc", "compauth"):
+        if auth[method] in _BAD:
+            warnings.append(f"{method.upper()} {auth[method]}")
+        if len(set(results.get(method, []))) > 1:
+            warnings.append(f"Conflicting {method.upper()} results: {', '.join(results[method])}")
+    if auth["dkim"] and all(v in _BAD for v in auth["dkim"]):
+        warnings.append(f"DKIM {_worst(auth['dkim'])}")
     from_domain = _domain(sender)
     reply_domains = {_domain(x) for _, x in getaddresses([result["reply_to"]]) if x}
     if from_domain and reply_domains - {from_domain}:
         warnings.append(f"Replies go to another domain ({', '.join(sorted(reply_domains))}) "
                         f"than the sender's ({from_domain})")
-    name = parseaddr(sender)[0]
+    name, address = parseaddr(sender)
     shown = re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", name)
-    if any(addr.lower() != parseaddr(sender)[1].lower() for addr in shown):
+    if any(addr.lower() != address.lower() for addr in shown):
         warnings.append(f"The display name shows an address ({shown[0]}) that is not the "
-                        f"sending address ({parseaddr(sender)[1]})")
-    if isinstance(result["spam"].get("scl"), int) and result["spam"]["scl"] >= 5:
-        warnings.append(f"Microsoft rated it as spam (SCL {result['spam']['scl']})")
+                        f"sending address ({address})")
+    if isinstance(spam.get("scl"), int) and spam["scl"] >= 5:
+        warnings.append(f"Microsoft rated it as spam (SCL {spam['scl']})")
     result["warnings"] = warnings
     return result
