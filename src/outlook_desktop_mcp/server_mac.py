@@ -7,6 +7,7 @@ Just run this on macOS with Outlook open and you have a full email MCP server.
 
 Entry point: python -m outlook_desktop_mcp (auto-detected on macOS)
 """
+import asyncio
 import sys
 import html
 import json
@@ -18,6 +19,8 @@ from mcp.server.fastmcp import FastMCP
 
 from outlook_desktop_mcp.applescript_bridge import AppleScriptBridge
 from outlook_desktop_mcp.utils.applescript_helpers import (
+    ARCHIVE_ALIASES,
+    FOLDER_MAP,
     ISO,
     calendar_lines,
     date_component_lines,
@@ -34,7 +37,9 @@ from outlook_desktop_mcp.utils.applescript_helpers import (
     RECORD_DELIM,
     SECTION_DELIM,
 )
+from outlook_desktop_mcp.utils import outlook_db
 from outlook_desktop_mcp.utils.links import extract_links, list_unsubscribe
+from outlook_desktop_mcp.utils.outlook_db import FLAG_COMPLETED, FLAGGED, MessageFilter
 from outlook_desktop_mcp.utils.recurrence import expand_series
 from datetime import datetime, timedelta
 
@@ -47,6 +52,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("outlook_desktop_mcp")
 
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        logger.warning("Invalid %s; using %s", name, default)
+        return default
+
+
+# A `whose` filter (unread, dates, subject, flags) makes Outlook read every
+# message of the folder. On an Inbox of 103 000 messages that kept Outlook
+# busy for over ten minutes after osascript had given up, and grew it past
+# 40 GB of memory. Folders larger than this are filtered through Outlook's
+# database instead (utils/outlook_db.py); without it, filters are refused.
+FILTER_FOLDER_LIMIT = _env_int("OUTLOOK_MCP_FILTER_FOLDER_LIMIT", 20000)
+
 # --- MCP Server ---
 
 mcp = FastMCP(
@@ -55,8 +76,9 @@ mcp = FastMCP(
         "This MCP server gives you full access to Microsoft Outlook on macOS "
         "via AppleScript automation. It can send emails, read inbox messages, "
         "search across folders, mark messages as read/unread, move messages "
-        "between folders, reply to emails, manage calendar events, and "
-        "manage tasks.\n\n"
+        "between folders, reply to emails, organize mail with categories, "
+        "flags and folders, manage calendar events, tasks and notes, and "
+        "search contacts.\n\n"
         "All operations use the locally running Outlook app — no "
         "Microsoft Graph API, no Entra app registration, no OAuth tokens needed. "
         "The user's existing Outlook session handles all authentication.\n\n"
@@ -64,19 +86,41 @@ mcp = FastMCP(
         "NOTE: entry_id values on macOS are numeric IDs (not hex strings like "
         "on Windows). They identify items within their folder context.\n\n"
         "Dates and times are returned as local ISO 8601 (2026-12-16T07:45:00).\n\n"
+        "With several accounts, \"inbox\" and the other built-in folder names "
+        "mean the default account's folders. To read another account's mail, "
+        "pass its email or name as `account` to list_emails, search_emails, "
+        "read_email, list_flagged or list_folders (list_accounts lists "
+        "them).\n\n"
+        "Filters and searches (unread_only, dates, sender, search_emails, "
+        "subject_search, list_flagged) on folders with more than "
+        f"{FILTER_FOLDER_LIMIT} messages go through Outlook's own database, "
+        "which covers the whole folder in about a second. There, subjects "
+        "are matched without their RE:/SV: prefix, and search_body matches "
+        "only the start of the body (Outlook's preview).\n\n"
         "Prefer save_draft, or send=false on reply_email and forward_email, "
         "when the user has not explicitly asked for the message to be sent: "
         "the user can then review it in Outlook's Drafts folder.\n\n"
+        "Deleting moves items to Deleted Items. Confirm with the user before "
+        "delete_folder on a folder that holds messages, and before "
+        "bulk_update_emails deletes or moves many emails.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
         "- Email: send, save/send drafts, list, read, search, reply, forward, "
-        "mark read/unread, move\n"
+        "mark read/unread, move, delete, mark as junk, links and unsubscribe, "
+        "one action on up to 200 emails at once (bulk_update_emails)\n"
+        "- Categories, flags and importance: list and create categories, add/"
+        "remove/replace categories on emails, events and tasks, flag emails "
+        "for follow-up with due dates, list flagged emails, set importance\n"
         "- Calendar: list calendars, list events (recurring series expanded), "
         "create appointments/meetings, update, delete, search events, respond "
         "to meeting invitations, free/busy lookup\n"
         "- Tasks: create, list, complete, delete to-do items\n"
         "- Attachments: list and save attachments\n"
-        "- Folders: list folder hierarchy\n"
-        "- Account: out-of-office auto-reply, resolve names in the directory"
+        "- Folders: list the folder hierarchy, create, rename and delete mail "
+        "folders (built-in folders are protected)\n"
+        "- Contacts and notes: search saved contacts, list, read and create "
+        "Outlook notes\n"
+        "- Account: list accounts, out-of-office auto-reply, resolve names in "
+        "the directory, sync (send and receive) now"
     ),
 )
 
@@ -489,8 +533,25 @@ _MESSAGE_DETAIL = f'''        set m to message id mid
 SMALL_FOLDER = 3000
 
 
+def _filter_guard_lines(var: str = "folderRef") -> str:
+    """AppleScript that refuses a `whose` filter on a folder above
+    FILTER_FOLDER_LIMIT. Such folders go through Outlook's database; this is
+    reached only when that cannot be read."""
+    return (
+        f"set filterTotal to count of messages of {var}\n"
+        f"    if filterTotal > {FILTER_FOLDER_LIMIT} then error \"The folder holds \" & "
+        f"filterTotal & \" messages. Folders this large are searched through "
+        f"Outlook's database (Outlook.sqlite), which could not be read; through "
+        f"AppleScript, Outlook would read every message and hang for many "
+        f"minutes. List the folder without filters, or use a smaller folder. "
+        f"The limit, {FILTER_FOLDER_LIMIT}, is set by "
+        f"OUTLOOK_MCP_FILTER_FOLDER_LIMIT.\""
+    )
+
+
 def _message_scripts(folder: str, count: int, conditions: list[str],
-                     prelude: str = "", scan: int | None = None) -> tuple[str, str]:
+                     prelude: str = "", scan: int | None = None,
+                     account: str = "") -> tuple[str, str]:
     """Build the fast and the per-item AppleScript for a message query.
 
     conditions are AppleScript `whose` clauses joined with "and". scan, if
@@ -499,7 +560,8 @@ def _message_scripts(folder: str, count: int, conditions: list[str],
     """
     fetch = scan or count
     whose = " and ".join(conditions)
-    folder_set = folder_lines("folderRef", folder)
+    folder_set = folder_lines("folderRef", folder, account)
+    legacy_guard = _filter_guard_lines() if whose else ""
 
     if whose:
         msg_spec = f"(every message of folderRef whose {whose})"
@@ -510,6 +572,7 @@ def _message_scripts(folder: str, count: int, conditions: list[str],
         # of the first maxCount messages one by one.
         fast = f'''{prelude}tell application "Microsoft Outlook"
     {folder_set}
+    {_filter_guard_lines()}
     set idList to id of {msg_spec}
     set idCount to count of idList
     set maxCount to {fetch}
@@ -623,6 +686,7 @@ end tell'''
 
     legacy = f'''{prelude}tell application "Microsoft Outlook"
     {folder_set}
+    {legacy_guard}
     {legacy_set}
     set msgCount to count of allMsgs
     set maxCount to {fetch}
@@ -684,16 +748,24 @@ def _parse_message_records(raw: str) -> list[dict]:
     return results
 
 
-def _date_conditions(start_date: str, end_date: str, prop: str) -> tuple[list[str], str]:
-    """whose clauses and the date-building prelude for a received-time range."""
-    conditions, prelude = [], ""
-    if start_date:
-        prelude += date_component_lines("rangeStart", parse_iso(start_date, "start_date")) + "\n"
-        conditions.append(f"{prop} ≥ rangeStart")
+def _date_range(start_date: str, end_date: str) -> tuple[datetime | None, datetime | None]:
+    start = parse_iso(start_date, "start_date") if start_date else None
+    end = None
     if end_date:
         end = parse_iso(end_date, "end_date")
         if len(end_date.strip()) <= 10:  # a bare date includes that whole day
             end = end.replace(hour=23, minute=59, second=59)
+    return start, end
+
+
+def _date_conditions(start_date: str, end_date: str, prop: str) -> tuple[list[str], str]:
+    """whose clauses and the date-building prelude for a received-time range."""
+    conditions, prelude = [], ""
+    start, end = _date_range(start_date, end_date)
+    if start:
+        prelude += date_component_lines("rangeStart", start) + "\n"
+        conditions.append(f"{prop} ≥ rangeStart")
+    if end:
         prelude += date_component_lines("rangeEnd", end) + "\n"
         conditions.append(f"{prop} ≤ rangeEnd")
     return conditions, prelude
@@ -705,11 +777,61 @@ def _filter_sender(results: list[dict], sender: str) -> list[dict]:
             if needle in r["sender"].lower() or needle in r["sender_name"].lower()]
 
 
+async def _probe_folder(folder: str, account: str) -> tuple[int, int]:
+    """The folder's ID and message count."""
+    script = f'''tell application "Microsoft Outlook"
+    {folder_lines("folderRef", folder, account)}
+    return ((id of folderRef) as text) & "{DELIM}" & ((count of messages of folderRef) as text)
+end tell'''
+    fid, _, total = (await bridge.run(script)).partition(DELIM)
+    return int(fid), int(total)
+
+
+async def _messages_by_ids(ids: list[int]) -> list[dict]:
+    """Summaries of the messages with these IDs; ones gone since are skipped."""
+    if not ids:
+        return []
+    script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with midRef in {{{", ".join(str(int(i)) for i in ids)}}}
+        set mid to contents of midRef
+        try
+{_MESSAGE_DETAIL}
+        end try
+    end repeat
+    return output
+end tell'''
+    return _parse_message_records(await bridge.run(script))
+
+
+async def _large_folder_ids(folder: str, account: str, flt: MessageFilter,
+                            limit: int) -> list[int] | None:
+    """IDs matching `flt` in a folder above FILTER_FOLDER_LIMIT, newest first,
+    from Outlook's database. None for a smaller folder, or when the database
+    cannot be used: the caller then filters through AppleScript."""
+    db = outlook_db.locate()
+    if db is None:
+        return None
+    fid, total = await _probe_folder(folder, account)
+    if total <= FILTER_FOLDER_LIMIT:
+        return None
+    return await asyncio.to_thread(outlook_db.message_ids, db, fid, total, flt, limit)
+
+
 async def _query_messages(folder: str, count: int, conditions: list[str],
-                          prelude: str, sender: str) -> list[dict]:
+                          prelude: str, sender: str, account: str = "",
+                          flt: MessageFilter | None = None) -> list[dict]:
+    """Messages of a folder, newest first. `conditions` (AppleScript whose
+    clauses) and `flt` describe the same filter: a large folder is filtered
+    through Outlook's database with `flt`, a smaller one with `conditions`."""
     count = _count(count)
+    if flt is not None and (conditions or sender.strip()):
+        flt.sender = sender.strip()
+        ids = await _large_folder_ids(folder, account, flt, count)
+        if ids is not None:
+            return (await _messages_by_ids(ids))[:count]
     scan = max(count * 20, 200) if sender.strip() else None
-    fast, legacy = _message_scripts(folder, count, conditions, prelude, scan)
+    fast, legacy = _message_scripts(folder, count, conditions, prelude, scan, account)
     results = _parse_message_records(await _run_with_fallback(fast, legacy))
     if sender.strip():
         results = _filter_sender(results, sender)
@@ -724,6 +846,7 @@ async def list_emails(
     start_date: str = "",
     end_date: str = "",
     sender: str = "",
+    account: str = "",
 ) -> str:
     """List recent emails from a specified Outlook folder.
 
@@ -749,6 +872,9 @@ async def list_emails(
         sender: Optional. Only emails whose sender address or name contains
             this text (case-insensitive). Scans the newest 20 x count
             messages (at least 200).
+        account: Optional. Email address or name of the account whose
+            folder to read (see list_accounts). Default: built-in names such
+            as "inbox" mean the default account's folder.
 
     Returns:
         JSON array of email summary objects.
@@ -759,15 +885,17 @@ async def list_emails(
         return _error(str(e))
     if unread_only:
         conditions.insert(0, "is read is false")
+    start, end = _date_range(start_date, end_date)
+    flt = MessageFilter(unread_only=unread_only, start=start, end=end)
 
     try:
-        results = await _query_messages(folder, count, conditions, prelude, sender)
+        results = await _query_messages(folder, count, conditions, prelude, sender, account, flt)
 
         # Fallback: New Outlook for Mac keeps Exchange messages outside the
         # AppleScript-visible mailbox. If an unfiltered inbox query returned
         # nothing, try reading the visible message list via UI scripting.
         if (not results and folder.lower().strip() == "inbox"
-                and not conditions and not sender.strip()):
+                and not conditions and not sender.strip() and not account.strip()):
             try:
                 results = await _ui_list_messages(bridge, _count(count))
             except Exception:
@@ -787,6 +915,7 @@ async def read_email(
     entry_id: str = "",
     subject_search: str = "",
     folder: str = "inbox",
+    account: str = "",
 ) -> str:
     """Read the full content of a specific email.
 
@@ -799,6 +928,9 @@ async def read_email(
             search_emails).
         subject_search: Alternative to entry_id. Text to match in the subject.
         folder: Folder to search when using subject_search. Default "inbox".
+        account: Optional, with subject_search. Email address or name of
+            the account whose folder to search (see list_accounts). Not
+            needed with entry_id, which already names one email.
 
     Returns:
         JSON object with full email details (entry_id, subject, sender,
@@ -812,7 +944,14 @@ async def read_email(
             return _error(str(e))
         find = f"set m to message id {eid}"
     elif subject_search:
-        find = f'''{folder_lines("folderRef", folder)}
+        try:
+            ids = await _large_folder_ids(folder, account, MessageFilter(text=subject_search), 1)
+        except Exception as e:
+            return f"Error reading email: {e}"
+        if ids == []:
+            return _error(f"No email found matching '{subject_search}'")
+        find = f"set m to message id {ids[0]}" if ids else f'''{folder_lines("folderRef", folder, account)}
+    {_filter_guard_lines()}
     set matchMsgs to messages of folderRef whose subject contains "{escape(subject_search)}"
     if (count of matchMsgs) = 0 then return "NOT_FOUND"
     set m to item 1 of matchMsgs'''
@@ -1183,7 +1322,7 @@ def _folder_listing_pass(level: int, max_depth: int) -> str:
 # =====================================================================
 
 @mcp.tool()
-async def list_folders(max_depth: int = 2) -> str:
+async def list_folders(max_depth: int = 2, account: str = "") -> str:
     """List all mail folders in the user's Outlook mailbox.
 
     Returns a JSON array showing the folder hierarchy with item counts,
@@ -1197,6 +1336,9 @@ async def list_folders(max_depth: int = 2) -> str:
         max_depth: How many levels deep to recurse into subfolders.
             Default 2 (top-level plus one level of subfolders); values
             above 5 are capped at 5.
+        account: Optional. Email address or name of one account (see
+            list_accounts) to list only its folders. Default: all accounts
+            and On My Computer.
 
     Returns:
         JSON array of folder objects with account, name, item_count,
@@ -1204,6 +1346,9 @@ async def list_folders(max_depth: int = 2) -> str:
     """
     depth = max(1, min(int(max_depth), 5))
     listing_pass = _folder_listing_pass(1, depth)
+    wanted = escape(account.strip())
+    keep = (f'(email address of a) is "{wanted}" or (name of a) is "{wanted}"'
+            if wanted else "true")
 
     # Enumerate folders per account so identically named folders (the empty
     # local "On My Computer" Inbox vs the real Exchange Inbox) are
@@ -1214,26 +1359,36 @@ async def list_folders(max_depth: int = 2) -> str:
     set acctNames to {{}}
     try
         repeat with a in exchange accounts
-            set end of acctRefs to a
-            set end of acctNames to name of a
+            if {keep} then
+                set end of acctRefs to a
+                set end of acctNames to name of a
+            end if
         end repeat
     end try
     try
         repeat with a in imap accounts
-            set end of acctRefs to a
-            set end of acctNames to name of a
+            if {keep} then
+                set end of acctRefs to a
+                set end of acctNames to name of a
+            end if
         end repeat
     end try
     try
         repeat with a in pop accounts
-            set end of acctRefs to a
-            set end of acctNames to name of a
+            if {keep} then
+                set end of acctRefs to a
+                set end of acctNames to name of a
+            end if
         end repeat
     end try
-    try
-        set end of acctRefs to on my computer
-        set end of acctNames to "On My Computer"
-    end try
+    if "{wanted}" is "" then
+        try
+            set end of acctRefs to on my computer
+            set end of acctNames to "On My Computer"
+        end try
+    else if (count of acctRefs) is 0 then
+        error "Account not found: {wanted}. Use list_accounts to see the accounts."
+    end if
     set output to ""
     repeat with k from 1 to count of acctRefs
         set acctName to item k of acctNames
@@ -1255,7 +1410,10 @@ end tell'''
 end tell'''
 
     try:
-        raw = await _run_with_fallback(fast_script, legacy_script)
+        # The legacy fallback lists every folder without accounts, so it
+        # cannot honour an account filter.
+        raw = (await bridge.run(fast_script) if wanted
+               else await _run_with_fallback(fast_script, legacy_script))
         if not raw:
             return json.dumps([])
 
@@ -1299,6 +1457,7 @@ async def search_emails(
     start_date: str = "",
     end_date: str = "",
     sender: str = "",
+    account: str = "",
 ) -> str:
     """Search for emails in Outlook by text.
 
@@ -1311,14 +1470,19 @@ async def search_emails(
         folder: Folder to search in. Default "inbox". Supports the same
             names and "Parent/Child" paths as list_emails.
         count: Maximum results to return. Default 10, max 500.
-        search_body: If true, also match the message body. Slower on large
-            folders; combine with start_date to keep it fast.
+        search_body: If true, also match the message body. Slower on
+            folders up to 20 000 messages; combine with start_date there.
+            In larger folders, searched through Outlook's database, only the
+            start of the body (Outlook's preview) is matched.
         start_date: Optional. Only emails received on or after this date
             (ISO 8601).
         end_date: Optional. Only emails received on or before this date. A
             bare date includes the whole day.
         sender: Optional. Only emails whose sender address or name contains
             this text (case-insensitive).
+        account: Optional. Email address or name of the account whose
+            folder to read (see list_accounts). Default: built-in names such
+            as "inbox" mean the default account's folder.
 
     Returns:
         JSON array of matching email summaries, or an error.
@@ -1331,12 +1495,14 @@ async def search_emails(
         text_condition = f'subject contains "{safe_query}"'
     try:
         date_conds, prelude = _date_conditions(start_date, end_date, "time received")
+        start, end = _date_range(start_date, end_date)
     except ValueError as e:
         return _error(str(e))
+    flt = MessageFilter(text=query, text_in_body=search_body, start=start, end=end)
 
     try:
         results = await _query_messages(folder, count, [text_condition] + date_conds,
-                                        prelude, sender)
+                                        prelude, sender, account, flt)
         return json.dumps(results, indent=2, default=str)
     except Exception as e:
         return f"Error searching emails: {e}"
@@ -2879,7 +3045,8 @@ async def set_categories(
 
     Args:
         entry_id: The numeric ID of the item.
-        categories: Category names, separated by semicolons. They must
+        categories: Category names, separated by semicolons (commas also
+            separate names, as on Windows). They must
             exist (see list_categories; create_category makes new ones).
             With mode="replace", an empty string clears all categories.
         mode: "add" (default) keeps existing categories, "remove" removes
@@ -3024,6 +3191,7 @@ async def list_flagged(
     folder: str = "inbox",
     count: int = 20,
     include_completed: bool = False,
+    account: str = "",
 ) -> str:
     """List emails flagged for follow-up, with their due dates.
 
@@ -3031,6 +3199,9 @@ async def list_flagged(
         folder: Folder to look in. Default "inbox". Same names as list_emails.
         count: Maximum number of emails. Default 20, max 500.
         include_completed: Also list flags marked complete. Default false.
+        account: Optional. Email address or name of the account whose
+            folder to read (see list_accounts). Default: built-in names such
+            as "inbox" mean the default account's folder.
 
     Returns:
         JSON array of email summaries with flag and due_date, newest first.
@@ -3038,7 +3209,8 @@ async def list_flagged(
     condition = ("(todo flag = not completed or todo flag = completed)" if include_completed
                  else "todo flag = not completed")
     try:
-        results = await _query_messages(folder, count, [condition], "", "")
+        flt = MessageFilter(flag_states=(FLAGGED, FLAG_COMPLETED) if include_completed else (FLAGGED,))
+        results = await _query_messages(folder, count, [condition], "", "", account, flt)
         if not results:
             return json.dumps([])
         ids = ", ".join(str(validate_id(r["entry_id"])) for r in results)
@@ -3046,12 +3218,15 @@ async def list_flagged(
     set output to ""
     repeat with midRef in {{{ids}}}
         set mid to contents of midRef
-        set m to message id mid
-        set mdue to ""
+        -- A message moved or deleted since the first query is skipped.
         try
-            set mdue to (due date of m) {ISO}
+            set m to message id mid
+            set mdue to ""
+            try
+                set mdue to (due date of m) {ISO}
+            end try
+            set output to output & (mid as text) & "{DELIM}" & ((todo flag of m) as text) & "{DELIM}" & mdue & "{RECORD_DELIM}"
         end try
-        set output to output & (mid as text) & "{DELIM}" & ((todo flag of m) as text) & "{DELIM}" & mdue & "{RECORD_DELIM}"
     end repeat
     return output
 end tell'''
@@ -3105,9 +3280,81 @@ end tell'''
 # ---------------------------------------------------------------------
 
 def _is_builtin_folder(folder: str) -> bool:
-    from outlook_desktop_mcp.utils.applescript_helpers import ARCHIVE_ALIASES, FOLDER_MAP
     key = folder.lower().strip().strip("/")
     return key in FOLDER_MAP or key in ARCHIVE_ALIASES
+
+
+_BUILTIN_FOLDER_PROPS = ("root folder", "inbox", "drafts", "sent items",
+                         "deleted items", "junk mail", "outbox")
+
+
+def _builtin_guard_lines(var: str, verb: str) -> str:
+    """AppleScript that stops with an error when the folder in `var` is a
+    built-in folder of its account.
+
+    _is_builtin_folder only knows the names in FOLDER_MAP; a built-in folder
+    shown in another language ("Saapuneet") is found by name and must be
+    caught here, by ID. Fails closed: a folder whose account or built-in
+    folders cannot be read (On My Computer has no account) is refused.
+    """
+    checks = "\n".join(
+        f"    try\n        set end of builtinIds to id of ({prop} of guardAcct)\n    end try"
+        for prop in _BUILTIN_FOLDER_PROPS)
+    return f'''set guardAcct to missing value
+    try
+        set guardAcct to account of {var}
+    end try
+    if guardAcct is missing value then error "Cannot tell whether this is a built-in folder (it has no account, e.g. On My Computer), so it is not {verb}. Do it in Outlook."
+    set builtinIds to {{}}
+{checks}
+    if (count of builtinIds) is 0 then error "Cannot read the built-in folders of this folder's account, so it is not {verb}. Do it in Outlook."
+    if builtinIds contains (id of {var}) then error "Built-in folders cannot be {verb}"'''
+
+
+def _trash_guard_lines(folder_expr: str, acct_expr: str, what: str) -> str:
+    """AppleScript that stops with an error when `folder_expr` is the Deleted
+    Items folder of `acct_expr` or lies inside it.
+
+    Outlook's delete moves an item to Deleted Items; on an item that is
+    already there it removes it for good, which the delete tools promise
+    not to do. Fails closed: nothing is deleted unless the walk up the
+    folder chain reaches the account's root folder without passing Deleted
+    Items (On My Computer has no account, so its items are refused).
+    """
+    return f'''set trashId to missing value
+    set rootId to missing value
+    try
+        set trashId to id of (deleted items of ({acct_expr}))
+        set rootId to id of (root folder of ({acct_expr}))
+    end try
+    if trashId is missing value or rootId is missing value then error "Cannot find the Deleted Items folder of {what.lower()}'s account (e.g. On My Computer), so it is not deleted. Delete it in Outlook."
+    set walkRef to {folder_expr}
+    set reachedRoot to false
+    repeat 50 times
+        if walkRef is missing value then exit repeat
+        set walkId to id of walkRef
+        if walkId = trashId then error "{what} is already in Deleted Items, where deleting removes it permanently. Do that in Outlook if it is intended."
+        if walkId = rootId then
+            set reachedRoot to true
+            exit repeat
+        end if
+        try
+            set walkRef to container of walkRef
+        on error
+            exit repeat
+        end try
+    end repeat
+    if not reachedRoot then error "Cannot check whether {what.lower()} is in Deleted Items, so it is not deleted. Delete it in Outlook."'''
+
+
+def _junk_lines(item: str) -> str:
+    """AppleScript that moves `item` to the Junk Email folder of its own
+    account (`junk mail` alone is the default account's)."""
+    return f'''set junkRef to junk mail
+    try
+        set junkRef to junk mail of (account of {item})
+    end try
+    move {item} to junkRef'''
 
 
 @mcp.tool()
@@ -3161,6 +3408,7 @@ async def rename_folder(folder: str, new_name: str) -> str:
         return _error("new_name must not be empty or contain '/'")
     script = f'''tell application "Microsoft Outlook"
     {folder_lines("f", folder)}
+    {_builtin_guard_lines("f", "renamed")}
     set name of f to "{escape(new_name.strip())}"
     return name of f
 end tell'''
@@ -3175,8 +3423,10 @@ end tell'''
 async def delete_folder(folder: str) -> str:
     """Delete a mail folder: it and its messages move to Deleted Items.
 
-    Built-in folders cannot be deleted. Confirm with the user first when the
-    folder holds messages.
+    Built-in folders cannot be deleted, and neither can a folder that is
+    already in Deleted Items (deleting it there would be permanent) or one
+    in On My Computer, where that cannot be checked. Confirm with the user
+    first when the folder holds messages.
 
     Args:
         folder: The folder to delete (name or "Parent/Child" path).
@@ -3188,6 +3438,8 @@ async def delete_folder(folder: str) -> str:
         return _error("Built-in folders cannot be deleted")
     script = f'''tell application "Microsoft Outlook"
     {folder_lines("f", folder)}
+    {_builtin_guard_lines("f", "deleted")}
+    {_trash_guard_lines("f", "account of f", "The folder")}
     set n to count of messages of f
     set fname to name of f
     delete f
@@ -3208,6 +3460,10 @@ end tell'''
 async def delete_email(entry_id: str) -> str:
     """Delete an email: it moves to Deleted Items (not permanently deleted).
 
+    An email that is already in Deleted Items is left there: deleting it
+    again would remove it permanently. So is an email in On My Computer,
+    where that cannot be checked.
+
     Args:
         entry_id: The numeric ID of the email.
 
@@ -3221,6 +3477,7 @@ async def delete_email(entry_id: str) -> str:
     script = f'''tell application "Microsoft Outlook"
     set m to message id {eid}
     set msubject to subject of m
+    {_trash_guard_lines("folder of m", "account of m", "The email")}
     delete m
     return msubject
 end tell'''
@@ -3232,7 +3489,7 @@ end tell'''
 
 @mcp.tool()
 async def mark_as_junk(entry_id: str) -> str:
-    """Move an email to the Junk Email folder.
+    """Move an email to the Junk Email folder of its own account.
 
     Args:
         entry_id: The numeric ID of the email.
@@ -3247,7 +3504,7 @@ async def mark_as_junk(entry_id: str) -> str:
     script = f'''tell application "Microsoft Outlook"
     set m to message id {eid}
     set msubject to subject of m
-    move m to junk mail
+    {_junk_lines("m")}
     return msubject
 end tell'''
     try:
@@ -3271,9 +3528,10 @@ async def bulk_update_emails(entry_ids: list[str], action: str, value: str = "")
     Args:
         entry_ids: The numeric IDs of the emails.
         action: One of mark_read, mark_unread, move (value = target folder),
-            delete (to Deleted Items), junk, flag (value = optional ISO due
+            delete (to Deleted Items; emails already there are listed as
+            failed, not removed permanently), junk, flag (value = optional ISO due
             date), complete_flag, clear_flag, add_category, remove_category
-            (value = category names separated by semicolons), set_importance
+            (value = category names separated by semicolons or commas), set_importance
             (value = high, normal or low).
         value: The argument the action needs, see above.
 
@@ -3297,9 +3555,9 @@ async def bulk_update_emails(entry_ids: list[str], action: str, value: str = "")
             setup = folder_lines("destRef", value)
             body = "        move m to destRef"
         elif action == "delete":
-            body = "        delete m"
+            body = _trash_guard_lines("folder of m", "account of m", "The email") + "\n        delete m"
         elif action == "junk":
-            body = "        move m to junk mail"
+            body = _junk_lines("m")
         elif action in ("flag", "complete_flag", "clear_flag"):
             kind = {"flag": "flag", "complete_flag": "complete", "clear_flag": "clear"}[action]
             prelude, body = _flag_lines("m", kind, value if action == "flag" else "", "", "")
@@ -3359,6 +3617,9 @@ async def search_contacts(query: str, count: int = 10) -> str:
 
     For people in the organization who are not saved as contacts, use
     resolve_names (the Exchange directory) instead.
+
+    Email addresses are searched only when no contact's name or company
+    matches: that scan reads every contact and is slower.
 
     Args:
         query: Text to find in the name, company or an email address.
@@ -3550,24 +3811,25 @@ async def sync_mail(account: str = "") -> str:
     to start now.
 
     Args:
-        account: Optional. Email of the Exchange account. Default: all
-            Exchange accounts.
+        account: Optional. Email address or name of the account (Exchange,
+            IMAP or POP). Default: all accounts.
 
     Returns:
         Confirmation with how many accounts were asked to sync.
     """
-    if account.strip():
-        body = (exchange_account_lines("acct", account)
-                + "\n    sync acct\n    return \"1\"")
-    else:
-        body = '''set n to 0
-    repeat with a in exchange accounts
-        sync (contents of a)
-        set n to n + 1
-    end repeat
-    return n as text'''
+    wanted = escape(account.strip())
+    match = f'(email address of aRef) is "{wanted}" or (name of aRef) is "{wanted}"' if wanted else "true"
     script = f'''tell application "Microsoft Outlook"
-    {body}
+    set n to 0
+    repeat with a in (exchange accounts & imap accounts & pop accounts)
+        set aRef to contents of a
+        if {match} then
+            sync aRef
+            set n to n + 1
+        end if
+    end repeat
+    if n is 0 and "{wanted}" is not "" then error "Account not found: {wanted}"
+    return n as text
 end tell'''
     try:
         n = (await bridge.run(script)).strip()
@@ -3577,8 +3839,51 @@ end tell'''
 
 
 # =====================================================================
-# ACCOUNT TOOLS: out of office, directory lookup
+# ACCOUNT TOOLS: accounts, out of office, directory lookup
 # =====================================================================
+
+@mcp.tool()
+async def list_accounts() -> str:
+    """List the mail accounts configured in Outlook.
+
+    Pass an account's email or name as the `account` argument of
+    list_emails, search_emails, read_email, list_flagged or list_folders
+    to read that account's folders. Without it, "inbox" and the other
+    built-in names mean the default account's folders.
+
+    Returns:
+        JSON array of {name, email, type, is_default}, type being
+        "exchange", "imap" or "pop".
+    """
+    script = f'''tell application "Microsoft Outlook"
+    set defaultId to missing value
+    try
+        set defaultId to id of default account
+    end try
+    set output to ""
+    repeat with kindPair in {{{{"exchange", exchange accounts}}, {{"imap", imap accounts}}, {{"pop", pop accounts}}}}
+        repeat with a in (item 2 of kindPair)
+            set aRef to contents of a
+            set aEmail to ""
+            try
+                set aEmail to email address of aRef
+            end try
+            set output to output & (name of aRef) & "{DELIM}" & aEmail & "{DELIM}" & (item 1 of kindPair) & "{DELIM}" & (((id of aRef) = defaultId) as text) & "{RECORD_DELIM}"
+        end repeat
+    end repeat
+    return output
+end tell'''
+    try:
+        results = []
+        for record in (await bridge.run(script)).split(RECORD_DELIM):
+            p = record.split(DELIM)
+            if record.strip() and len(p) >= 4:
+                results.append({"name": _clean(p[0]), "email": _clean(p[1]),
+                                "type": p[2].strip(), "is_default": p[3].strip() == "true"})
+        return json.dumps(results, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error listing accounts: {e}"
+
 
 @mcp.tool()
 async def get_out_of_office(account: str = "") -> str:

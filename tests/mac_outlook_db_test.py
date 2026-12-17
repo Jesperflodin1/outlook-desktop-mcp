@@ -1,0 +1,158 @@
+"""Tests for filtering large folders through Outlook's database, with a small
+fixture database in Outlook's schema (no Outlook required)."""
+import asyncio
+import json
+import sqlite3
+from datetime import datetime
+
+import pytest
+
+from outlook_desktop_mcp import server_mac
+from outlook_desktop_mcp.utils import outlook_db
+from outlook_desktop_mcp.utils.applescript_helpers import DELIM, RECORD_DELIM
+from outlook_desktop_mcp.utils.outlook_db import MessageFilter
+
+FOLDER = 159
+
+
+def ts(text):
+    return int(datetime.fromisoformat(text).timestamp())
+
+
+ROWS = [  # id, folder, received, read, flag, subject, sender, address, preview, hidden
+    (1, FOLDER, ts("2026-12-17 09:00"), 0, 1, "Faktura december", "Åsa Öberg", "asa@x.se", "Hej, här kommer", 0),
+    (2, FOLDER, ts("2026-12-16 09:00"), 1, 2, "Möte om ÖVERSIKT", "Bo", "bo@y.se", "agenda: budget", 0),
+    (3, FOLDER, ts("2026-11-01 09:00"), 0, 0, "Gammal faktura", "Bo", "bo@y.se", "", 0),
+    (4, FOLDER, ts("2026-12-17 10:00"), 0, 0, "Dold faktura", "Bo", "bo@y.se", "", 1),
+    (5, 999, ts("2026-12-17 11:00"), 0, 0, "Faktura i annan mapp", "Bo", "bo@y.se", "", 0),
+]
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    path = tmp_path / "Outlook.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("""CREATE TABLE Mail (Record_RecordID INTEGER, Record_FolderID INTEGER,
+        Message_TimeReceived DATETIME, Message_ReadFlag BOOLEAN, Record_FlagStatus INTEGER,
+        Message_NormalizedSubject TEXT, Message_SenderList TEXT, Message_SenderAddressList TEXT,
+        Message_Preview TEXT, Message_Hidden BOOLEAN)""")
+    con.executemany("INSERT INTO Mail VALUES (?,?,?,?,?,?,?,?,?,?)", ROWS)
+    con.commit()
+    con.close()
+    monkeypatch.setenv("OUTLOOK_MCP_DB", str(path))
+    return path
+
+
+def ids(db, flt, total=4, limit=10):
+    return outlook_db.message_ids(db, FOLDER, total, flt, limit)
+
+
+def test_locate_honours_the_override(db, monkeypatch):
+    assert outlook_db.locate() == db
+    monkeypatch.setenv("OUTLOOK_MCP_DB", "off")
+    assert outlook_db.locate() is None
+
+
+@pytest.mark.parametrize("flt,expected", [
+    (MessageFilter(), [1, 2, 3]),  # newest first; hidden and other folders left out
+    (MessageFilter(text="faktura"), [1, 3]),
+    (MessageFilter(text="översikt"), [2]),  # non-ASCII case folding
+    (MessageFilter(text="budget"), []),
+    (MessageFilter(text="budget", text_in_body=True), [2]),
+    (MessageFilter(unread_only=True), [1, 3]),
+    (MessageFilter(flag_states=(outlook_db.FLAGGED,)), [1]),
+    (MessageFilter(flag_states=(outlook_db.FLAGGED, outlook_db.FLAG_COMPLETED)), [1, 2]),
+    (MessageFilter(start=datetime(2026, 12, 1)), [1, 2]),
+    (MessageFilter(end=datetime(2026, 12, 16, 23, 59, 59)), [2, 3]),
+    (MessageFilter(sender="öberg"), [1]),
+    (MessageFilter(sender="bo@y"), [2, 3]),
+])
+def test_filters(db, flt, expected):
+    assert ids(db, flt) == expected
+
+
+def test_limit(db):
+    assert ids(db, MessageFilter(), limit=1) == [1]
+
+
+def test_wrong_profile_or_schema_returns_none(db, tmp_path):
+    # A count far from AppleScript's means another profile's database.
+    assert ids(db, MessageFilter(), total=5000) is None
+    broken = tmp_path / "broken.sqlite"
+    sqlite3.connect(broken).execute("CREATE TABLE Other (x)").connection.close()
+    assert outlook_db.message_ids(broken, FOLDER, 0, MessageFilter(), 10) is None
+
+
+# --- the tools use the database for large folders only -----------------------------
+
+class FakeBridge:
+    def __init__(self, outputs):
+        self.outputs, self.scripts = list(outputs), []
+
+    async def run(self, script, timeout=None):
+        self.scripts.append(script)
+        return self.outputs.pop(0) if len(self.outputs) > 1 else self.outputs[0]
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    def install(*outputs):
+        bridge = FakeBridge(outputs or [""])
+        monkeypatch.setattr(server_mac, "bridge", bridge)
+        return bridge
+    return install
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def record(mid, received="2026-12-17T09:00:00"):
+    return DELIM.join([str(mid), "S", "a@b.se", "A", received, "false", "0"]) + RECORD_DELIM
+
+
+def test_large_folder_search_uses_the_database(db, fake, monkeypatch):
+    monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
+    bridge = fake(f"{FOLDER}{DELIM}4", record(1) + record(3, "2026-11-01T09:00:00"))
+    result = json.loads(run(server_mac.search_emails("faktura", account="Arbete")))
+    probe, details = bridge.scripts
+    assert "set folderRef to inbox of folderRefAcct" in probe and "count of messages of folderRef" in probe
+    assert "repeat with midRef in {1, 3}" in details and " whose " not in details
+    assert [r["entry_id"] for r in result] == ["1", "3"]
+
+
+def test_large_folder_with_no_match_returns_empty(db, fake, monkeypatch):
+    monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
+    bridge = fake(f"{FOLDER}{DELIM}4")
+    assert json.loads(run(server_mac.search_emails("saknas"))) == []
+    assert len(bridge.scripts) == 1  # the probe only
+
+
+def test_read_email_subject_search_in_large_folder(db, fake, monkeypatch):
+    monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
+    bridge = fake(f"{FOLDER}{DELIM}4", "")
+    run(server_mac.read_email(subject_search="Möte"))
+    assert "set m to message id 2" in bridge.scripts[1] and " whose " not in bridge.scripts[1]
+    fake(f"{FOLDER}{DELIM}4")
+    assert "No email found" in run(server_mac.read_email(subject_search="saknas"))
+
+
+def test_small_folder_keeps_the_whose_filter(db, fake):
+    bridge = fake(f"{FOLDER}{DELIM}4", record(1))
+    run(server_mac.search_emails("faktura"))
+    assert "every message of folderRef whose subject contains" in bridge.scripts[1]
+
+
+def test_unusable_database_falls_back_to_the_guarded_whose(db, fake, monkeypatch):
+    monkeypatch.setattr(server_mac, "FILTER_FOLDER_LIMIT", 3)
+    bridge = fake(f"{FOLDER}{DELIM}50000", "")  # count disagrees: other profile
+    run(server_mac.list_emails(unread_only=True))
+    assert "if filterTotal > 3 then error" in bridge.scripts[1]
+
+
+def test_unfiltered_listing_never_probes(db, fake):
+    bridge = fake("")
+    run(server_mac.list_emails(count=5))
+    # (an empty inbox also tries the UI list, a second script)
+    assert not any("((id of folderRef) as text)" in x for x in bridge.scripts)
+    assert " whose " not in bridge.scripts[0]

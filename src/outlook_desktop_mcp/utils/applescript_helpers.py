@@ -224,8 +224,89 @@ ARCHIVE_ALIASES = {"archive", "archives", "arkiv", "arkivet", "archiv", "arkisto
 ARCHIVE_NAMES = ["Archive", "Arkiv", "Archiv", "Arkisto"]
 
 
-def folder_lines(var: str, folder_name: str) -> str:
-    """AppleScript lines that set `var` to the folder named `folder_name`."""
+def account_lines(var: str, account: str) -> str:
+    """AppleScript lines that set `var` to the mail account (Exchange, IMAP
+    or POP) whose email address or name is `account`, ignoring case."""
+    safe = escape(account.strip())
+    return (
+        f"set {var} to missing value\n"
+        f"    repeat with acctItem in (exchange accounts & imap accounts & pop accounts)\n"
+        f"        set acctCand to contents of acctItem\n"
+        f'        if (email address of acctCand) is "{safe}" or (name of acctCand) is "{safe}" then\n'
+        f"            set {var} to acctCand\n"
+        f"            exit repeat\n"
+        f"        end if\n"
+        f"    end repeat\n"
+        f'    if {var} is missing value then error "Account not found: {safe}. '
+        f'Use list_accounts to see the accounts."'
+    )
+
+
+def _account_folder_lines(var: str, folder_name: str, account: str) -> str:
+    """folder_lines limited to one account's folders.
+
+    Built-in names map to that account's own Inbox, Sent Items and so on. A
+    custom name is searched through the account's whole folder tree,
+    shallowest first, as the application-wide `mail folder "X"` lookup also
+    finds nested folders. Later path segments name direct subfolders.
+    """
+    acct = f"{var}Acct"
+    lines = [account_lines(acct, account)]
+    key = folder_name.lower().strip().strip("/")
+    segments = [s.strip() for s in folder_name.split("/") if s.strip()] or ["inbox"]
+    if key in ARCHIVE_ALIASES:
+        names = ", ".join(f'"{n}"' for n in ARCHIVE_NAMES)
+        lines.append(
+            f"set {var} to missing value\n"
+            f"    set archiveBest to -1\n"
+            f"    repeat with archiveName in {{{names}}}\n"
+            f"        repeat with f in (every mail folder of (root folder of {acct}) whose name is (archiveName as text))\n"
+            f"            set archiveN to count of messages of f\n"
+            f"            if archiveN > archiveBest then\n"
+            f"                set archiveBest to archiveN\n"
+            f"                set {var} to contents of f\n"
+            f"            end if\n"
+            f"        end repeat\n"
+            f"    end repeat\n"
+            f'    if {var} is missing value then error "No archive folder found in account {escape(account.strip())}"'
+        )
+        segments = []
+    elif segments[0].lower() in FOLDER_MAP:
+        lines.append(f"set {var} to {FOLDER_MAP[segments[0].lower()]} of {acct}")
+    else:
+        safe = escape(segments[0])
+        lines.append(
+            f"set {var} to missing value\n"
+            f"    set folderQueue to {{root folder of {acct}}}\n"
+            f"    repeat while {var} is missing value and (count of folderQueue) > 0\n"
+            f"        set fqParent to item 1 of folderQueue\n"
+            f"        set folderQueue to rest of folderQueue\n"
+            f"        repeat with fqItem in (mail folders of fqParent)\n"
+            f"            set fqRef to contents of fqItem\n"
+            f'            if (name of fqRef) is "{safe}" then\n'
+            f"                set {var} to fqRef\n"
+            f"                exit repeat\n"
+            f"            end if\n"
+            f"            set end of folderQueue to fqRef\n"
+            f"        end repeat\n"
+            f"    end repeat\n"
+            f'    if {var} is missing value then error "Folder not found in account '
+            f'{escape(account.strip())}: {safe}"'
+        )
+    for segment in segments[1:]:
+        lines.append(f'set {var} to mail folder "{escape(segment)}" of {var}')
+    return "\n    ".join(lines)
+
+
+def folder_lines(var: str, folder_name: str, account: str = "") -> str:
+    """AppleScript lines that set `var` to the folder named `folder_name`.
+
+    With `account` (an email address or account name), the folder is looked
+    up in that account only; otherwise built-in names mean the default
+    account's folders and custom names are looked up in every account.
+    """
+    if account.strip():
+        return _account_folder_lines(var, folder_name, account)
     if folder_name.lower().strip() in ARCHIVE_ALIASES:
         names = ", ".join(f'"{n}"' for n in ARCHIVE_NAMES)
         # Several may exist (an empty "Archive" next to the real "Arkiv"),

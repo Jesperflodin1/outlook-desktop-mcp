@@ -38,8 +38,8 @@ When the server starts, it checks which operating system it is running on and ta
               ┌───────┴────────┐    ┌────────┴────────┐
               │  server.py     │    │  server_mac.py   │
               │  COM Bridge    │    │  AppleScript     │
-              │  (29 tools)    │    │  Bridge          │
-              │                │    │  (50 tools)      │
+              │  (30 tools)    │    │  Bridge          │
+              │                │    │  (51 tools)      │
               └───────┬────────┘    └────────┬─────────┘
                       |                      |
               OUTLOOK.EXE via         Microsoft Outlook
@@ -191,10 +191,11 @@ names, and `Parent/Child` paths as `list_folders` reports them.
 | `list_notes` / `get_note` / `create_note` | — | yes | Outlook notes |
 | `sync_mail` | — | yes | Ask Outlook to send and receive now |
 
-### Out of Office and Directory
+### Accounts, Out of Office and Directory
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
+| `list_accounts` | yes | yes | List the configured accounts; pass one as `account` to read its mail |
 | `get_out_of_office` | yes | yes | Check the Out of Office auto-reply settings |
 | `set_out_of_office` | — | yes | Turn auto-replies on (optionally scheduled) or off |
 | `resolve_names` | — | yes | Look up people in the Exchange directory (GAL) by name |
@@ -208,11 +209,16 @@ Outlook for Mac's AppleScript dictionary has no mail rules, so these exist only 
 | `list_rules` | yes | — | List all mail rules with enabled/disabled status |
 | `toggle_rule` | yes | — | Enable or disable a mail rule by name |
 
-**Total: 29 tools on Windows, 50 tools on macOS.**
+**Total: 30 tools on Windows, 51 tools on macOS.**
 
 On macOS all dates and times are returned as local ISO 8601
 (`2026-12-16T07:45:00`), and every `entry_id` must be a plain number:
 anything else is rejected before it reaches AppleScript.
+
+With several accounts, `inbox` and the other built-in folder names mean the
+default account's folders. On macOS, pass `account` (an email address or
+account name from `list_accounts`) to `list_emails`, `search_emails`,
+`read_email`, `list_flagged` or `list_folders` to read another account.
 
 ## Architecture Details
 
@@ -249,8 +255,18 @@ Each tool constructs a single AppleScript that fetches all needed data in one `o
 
 - Entry IDs on macOS are **numeric** (e.g. `42`), not hex strings. They identify items within their folder context.
 - Folder references use AppleScript's **locale-independent keywords** (`inbox`, `sent items`, `drafts`, `deleted items`) rather than localized folder names.
-- Search uses AppleScript's `whose` clause (e.g. `messages whose subject contains "query"`) instead of DASL filters.
+- Search uses AppleScript's `whose` clause (e.g. `messages whose subject contains "query"`) instead of DASL filters, in folders up to 20 000 messages.
 - User input is escaped for safe embedding in AppleScript strings to prevent script injection.
+
+**Large folders.** A `whose` filter makes Outlook load every message of the folder: about 20 a second, all kept in memory. On an Inbox of 103 000 messages, it ran for over ten minutes and grew Outlook past 40 GB. Above 20 000 messages, filters and searches (`unread_only`, dates, `sender`, `search_emails`, `read_email`'s `subject_search`, `list_flagged`) therefore query Outlook's own database instead. That is `Outlook.sqlite` in the Outlook profile, opened read-only. It answers for the whole folder in under a second, and AppleScript then fetches only the matching messages. There, subjects are matched without their `RE:`/`SV:` prefix, and `search_body` matches only the start of the body (Outlook's preview). The first time, macOS may ask to allow access to data from other apps.
+
+The database schema is Outlook's own and can change. If the database cannot be read, or its message count disagrees with Outlook's, the server falls back to AppleScript and refuses filters on such folders rather than hang Outlook. Settings:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `OUTLOOK_MCP_FILTER_FOLDER_LIMIT` | `20000` | Folders above this many messages are filtered through the database |
+| `OUTLOOK_MCP_DB` | the "Main Profile" database | Path to another `Outlook.sqlite`, or `off` to never use the database |
+| `OUTLOOK_MCP_SCRIPT_TIMEOUT` | `120` | Seconds before an AppleScript call is given up |
 
 ## Install from Source
 
@@ -347,8 +363,8 @@ Windows-only examples:
 outlook-desktop-mcp/
   src/outlook_desktop_mcp/
     entrypoint.py            # Platform detection → routes to correct server
-    server.py                # Windows MCP server (29 tools, COM automation)
-    server_mac.py            # macOS MCP server (50 tools, AppleScript)
+    server.py                # Windows MCP server (30 tools, COM automation)
+    server_mac.py            # macOS MCP server (51 tools, AppleScript)
     com_bridge.py            # Async-to-COM threading bridge (Windows)
     applescript_bridge.py    # Async osascript execution (macOS)
     tools/
