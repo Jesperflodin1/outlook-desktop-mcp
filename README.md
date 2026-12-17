@@ -39,7 +39,7 @@ When the server starts, it checks which operating system it is running on and ta
               │  server.py     │    │  server_mac.py   │
               │  COM Bridge    │    │  AppleScript     │
               │  (29 tools)    │    │  Bridge          │
-              │                │    │  (32 tools)      │
+              │                │    │  (33 tools)      │
               └───────┬────────┘    └────────┬─────────┘
                       |                      |
               OUTLOOK.EXE via         Microsoft Outlook
@@ -121,6 +121,7 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 | `search_emails` | yes | yes | Search subjects (Windows: and bodies); on macOS optionally bodies, date range and sender |
 | `reply_email` | yes | yes | Reply or reply-all, preserving the thread; on macOS `send=false` saves a draft |
 | `forward_email` | — | yes | Forward with attachments; `send=false` saves a draft |
+| `get_email_links` | — | yes | Link targets (Safe Links unwrapped) with surrounding text, and the List-Unsubscribe headers; opens nothing |
 | `mark_as_read` | yes | yes | Mark a specific email as read |
 | `mark_as_unread` | yes | yes | Mark a specific email as unread |
 | `move_email` | yes | yes | Move an email to Archive, Trash, or any folder |
@@ -182,7 +183,7 @@ These tools rely on COM-specific APIs (MAPI property accessors, the Rules object
 | `list_rules` | yes | — | List all mail rules with enabled/disabled status |
 | `toggle_rule` | yes | — | Enable or disable a mail rule by name |
 
-**Total: 29 tools on Windows, 32 tools on macOS.**
+**Total: 29 tools on Windows, 33 tools on macOS.**
 
 On macOS all dates and times are returned as local ISO 8601
 (`2026-12-16T07:45:00`), and every `entry_id` must be a plain number:
@@ -322,7 +323,7 @@ outlook-desktop-mcp/
   src/outlook_desktop_mcp/
     entrypoint.py            # Platform detection → routes to correct server
     server.py                # Windows MCP server (29 tools, COM automation)
-    server_mac.py            # macOS MCP server (32 tools, AppleScript)
+    server_mac.py            # macOS MCP server (33 tools, AppleScript)
     com_bridge.py            # Async-to-COM threading bridge (Windows)
     applescript_bridge.py    # Async osascript execution (macOS)
     tools/

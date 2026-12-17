@@ -34,6 +34,7 @@ from outlook_desktop_mcp.utils.applescript_helpers import (
     RECORD_DELIM,
     SECTION_DELIM,
 )
+from outlook_desktop_mcp.utils.links import extract_links, list_unsubscribe
 from outlook_desktop_mcp.utils.recurrence import expand_series
 from datetime import datetime, timedelta
 
@@ -2620,6 +2621,96 @@ end tell'''
         }, indent=2, default=str)
     except Exception as e:
         return f"Error saving attachment: {e}"
+
+
+# =====================================================================
+# get_email_links: link targets and unsubscribe headers
+# =====================================================================
+
+@mcp.tool()
+async def get_email_links(entry_id: str, only_unsubscribe: bool = False) -> str:
+    """List the links in an email and how to unsubscribe from it, without
+    opening anything.
+
+    read_email gives the plain-text body, where link targets are lost. This
+    tool reads the HTML body and the message headers instead:
+
+    - list_unsubscribe: the sender's official unsubscribe addresses from the
+      List-Unsubscribe header (what a mail client's own Unsubscribe button
+      uses). one_click=true means the web address unsubscribes with a single
+      POST request (RFC 8058). Prefer these over links in the body.
+    - links: every link in the body with its visible text, the text around
+      it (to tell apart several links called "here"), the href, and the real
+      target when Microsoft Safe Links has wrapped it. likely_unsubscribe
+      flags links whose text or sentence is about unsubscribing.
+
+    Nothing is opened or fetched. Do not open a link for the user unless they
+    ask: opening an unsubscribe or tracking link can itself unsubscribe or
+    count as a click. A sender's own click-tracking redirect cannot be
+    resolved without opening it; say so instead of guessing.
+
+    Args:
+        entry_id: The numeric ID of the email (from list_emails or
+            search_emails).
+        only_unsubscribe: If true, return only list_unsubscribe and the
+            links flagged likely_unsubscribe.
+
+    Returns:
+        JSON with entry_id, subject, sender, has_html, list_unsubscribe and
+        links.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {eid}
+    set msubject to subject of m
+    set msender to ""
+    try
+        set msenderRec to sender of m
+        set msender to address of msenderRec
+    end try
+    set mheaders to ""
+    try
+        set mheaders to headers of m
+    end try
+    set mhtml to false
+    try
+        set mhtml to has html of m
+    end try
+    set mcontent to ""
+    try
+        set mcontent to content of m
+    end try
+    return msubject & "{DELIM}" & msender & "{DELIM}" & (mhtml as text) & "{DELIM}" & mheaders & "{DELIM}" & mcontent
+end tell'''
+    try:
+        raw = await bridge.run(script)
+        parts = raw.split(DELIM, 4)
+        if len(parts) < 5:
+            return _error("Failed to read the email")
+        subject, sender, has_html, headers, content = parts
+        is_html = has_html.strip().lower() == "true"
+        if is_html:
+            links = extract_links(content)
+        else:
+            # Plain-text mail: bare URLs are the only links.
+            links = extract_links(re.sub(
+                r"(https?://[^\s<>\"]+)", r'<a href="\1">\1</a>', html.escape(content, quote=False)))
+        unsubscribe = list_unsubscribe(headers)
+        if only_unsubscribe:
+            links = [link for link in links if link["likely_unsubscribe"]]
+        return json.dumps({
+            "entry_id": str(eid),
+            "subject": html.unescape(_clean(subject)),
+            "sender": _clean(sender),
+            "has_html": is_html,
+            "list_unsubscribe": unsubscribe,
+            "links": links,
+        }, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error reading links: {e}"
 
 
 # =====================================================================
