@@ -18,6 +18,8 @@ from mcp.server.fastmcp import FastMCP
 
 from outlook_desktop_mcp.applescript_bridge import AppleScriptBridge
 from outlook_desktop_mcp.utils.applescript_helpers import (
+    ARCHIVE_ALIASES,
+    FOLDER_MAP,
     ISO,
     calendar_lines,
     date_component_lines,
@@ -55,8 +57,9 @@ mcp = FastMCP(
         "This MCP server gives you full access to Microsoft Outlook on macOS "
         "via AppleScript automation. It can send emails, read inbox messages, "
         "search across folders, mark messages as read/unread, move messages "
-        "between folders, reply to emails, manage calendar events, and "
-        "manage tasks.\n\n"
+        "between folders, reply to emails, organize mail with categories, "
+        "flags and folders, manage calendar events, tasks and notes, and "
+        "search contacts.\n\n"
         "All operations use the locally running Outlook app — no "
         "Microsoft Graph API, no Entra app registration, no OAuth tokens needed. "
         "The user's existing Outlook session handles all authentication.\n\n"
@@ -67,16 +70,27 @@ mcp = FastMCP(
         "Prefer save_draft, or send=false on reply_email and forward_email, "
         "when the user has not explicitly asked for the message to be sent: "
         "the user can then review it in Outlook's Drafts folder.\n\n"
+        "Deleting moves items to Deleted Items. Confirm with the user before "
+        "delete_folder on a folder that holds messages, and before "
+        "bulk_update_emails deletes or moves many emails.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
         "- Email: send, save/send drafts, list, read, search, reply, forward, "
-        "mark read/unread, move\n"
+        "mark read/unread, move, delete, mark as junk, links and unsubscribe, "
+        "one action on up to 200 emails at once (bulk_update_emails)\n"
+        "- Categories, flags and importance: list and create categories, add/"
+        "remove/replace categories on emails, events and tasks, flag emails "
+        "for follow-up with due dates, list flagged emails, set importance\n"
         "- Calendar: list calendars, list events (recurring series expanded), "
         "create appointments/meetings, update, delete, search events, respond "
         "to meeting invitations, free/busy lookup\n"
         "- Tasks: create, list, complete, delete to-do items\n"
         "- Attachments: list and save attachments\n"
-        "- Folders: list folder hierarchy\n"
-        "- Account: out-of-office auto-reply, resolve names in the directory"
+        "- Folders: list the folder hierarchy, create, rename and delete mail "
+        "folders (built-in folders are protected)\n"
+        "- Contacts and notes: search saved contacts, list, read and create "
+        "Outlook notes\n"
+        "- Account: out-of-office auto-reply, resolve names in the directory, "
+        "sync (send and receive) now"
     ),
 )
 
@@ -2879,7 +2893,8 @@ async def set_categories(
 
     Args:
         entry_id: The numeric ID of the item.
-        categories: Category names, separated by semicolons. They must
+        categories: Category names, separated by semicolons (commas also
+            separate names, as on Windows). They must
             exist (see list_categories; create_category makes new ones).
             With mode="replace", an empty string clears all categories.
         mode: "add" (default) keeps existing categories, "remove" removes
@@ -3046,12 +3061,15 @@ async def list_flagged(
     set output to ""
     repeat with midRef in {{{ids}}}
         set mid to contents of midRef
-        set m to message id mid
-        set mdue to ""
+        -- A message moved or deleted since the first query is skipped.
         try
-            set mdue to (due date of m) {ISO}
+            set m to message id mid
+            set mdue to ""
+            try
+                set mdue to (due date of m) {ISO}
+            end try
+            set output to output & (mid as text) & "{DELIM}" & ((todo flag of m) as text) & "{DELIM}" & mdue & "{RECORD_DELIM}"
         end try
-        set output to output & (mid as text) & "{DELIM}" & ((todo flag of m) as text) & "{DELIM}" & mdue & "{RECORD_DELIM}"
     end repeat
     return output
 end tell'''
@@ -3105,9 +3123,70 @@ end tell'''
 # ---------------------------------------------------------------------
 
 def _is_builtin_folder(folder: str) -> bool:
-    from outlook_desktop_mcp.utils.applescript_helpers import ARCHIVE_ALIASES, FOLDER_MAP
     key = folder.lower().strip().strip("/")
     return key in FOLDER_MAP or key in ARCHIVE_ALIASES
+
+
+_BUILTIN_FOLDER_PROPS = ("root folder", "inbox", "drafts", "sent items",
+                         "deleted items", "junk mail", "outbox")
+
+
+def _builtin_guard_lines(var: str, verb: str) -> str:
+    """AppleScript that stops with an error when the folder in `var` is a
+    built-in folder of its account.
+
+    _is_builtin_folder only knows the names in FOLDER_MAP; a built-in folder
+    shown in another language ("Saapuneet") is found by name and must be
+    caught here, by ID.
+    """
+    checks = "\n".join(
+        f"        try\n            set end of builtinIds to id of ({prop} of guardAcct)\n        end try"
+        for prop in _BUILTIN_FOLDER_PROPS)
+    return f'''set builtinIds to {{}}
+    try
+        set end of builtinIds to id of on my computer
+    end try
+    try
+        set guardAcct to account of {var}
+{checks}
+    end try
+    if builtinIds contains (id of {var}) then error "Built-in folders cannot be {verb}"'''
+
+
+def _trash_guard_lines(folder_expr: str, acct_expr: str, what: str) -> str:
+    """AppleScript that stops with an error when `folder_expr` is the Deleted
+    Items folder of `acct_expr` or lies inside it.
+
+    Outlook's delete moves an item to Deleted Items; on an item that is
+    already there it removes it for good, which the delete tools promise
+    not to do.
+    """
+    return f'''set trashId to missing value
+    try
+        set trashId to id of (deleted items of ({acct_expr}))
+    end try
+    if trashId is not missing value then
+        set walkRef to {folder_expr}
+        repeat 50 times
+            if walkRef is missing value then exit repeat
+            if (id of walkRef) = trashId then error "{what} is already in Deleted Items, where deleting removes it permanently. Do that in Outlook if it is intended."
+            try
+                set walkRef to container of walkRef
+            on error
+                exit repeat
+            end try
+        end repeat
+    end if'''
+
+
+def _junk_lines(item: str) -> str:
+    """AppleScript that moves `item` to the Junk Email folder of its own
+    account (`junk mail` alone is the default account's)."""
+    return f'''set junkRef to junk mail
+    try
+        set junkRef to junk mail of (account of {item})
+    end try
+    move {item} to junkRef'''
 
 
 @mcp.tool()
@@ -3161,6 +3240,7 @@ async def rename_folder(folder: str, new_name: str) -> str:
         return _error("new_name must not be empty or contain '/'")
     script = f'''tell application "Microsoft Outlook"
     {folder_lines("f", folder)}
+    {_builtin_guard_lines("f", "renamed")}
     set name of f to "{escape(new_name.strip())}"
     return name of f
 end tell'''
@@ -3175,8 +3255,9 @@ end tell'''
 async def delete_folder(folder: str) -> str:
     """Delete a mail folder: it and its messages move to Deleted Items.
 
-    Built-in folders cannot be deleted. Confirm with the user first when the
-    folder holds messages.
+    Built-in folders cannot be deleted, and neither can a folder that is
+    already in Deleted Items (deleting it there would be permanent). Confirm
+    with the user first when the folder holds messages.
 
     Args:
         folder: The folder to delete (name or "Parent/Child" path).
@@ -3188,6 +3269,8 @@ async def delete_folder(folder: str) -> str:
         return _error("Built-in folders cannot be deleted")
     script = f'''tell application "Microsoft Outlook"
     {folder_lines("f", folder)}
+    {_builtin_guard_lines("f", "deleted")}
+    {_trash_guard_lines("f", "account of f", "The folder")}
     set n to count of messages of f
     set fname to name of f
     delete f
@@ -3208,6 +3291,9 @@ end tell'''
 async def delete_email(entry_id: str) -> str:
     """Delete an email: it moves to Deleted Items (not permanently deleted).
 
+    An email that is already in Deleted Items is left there: deleting it
+    again would remove it permanently.
+
     Args:
         entry_id: The numeric ID of the email.
 
@@ -3221,6 +3307,7 @@ async def delete_email(entry_id: str) -> str:
     script = f'''tell application "Microsoft Outlook"
     set m to message id {eid}
     set msubject to subject of m
+    {_trash_guard_lines("folder of m", "account of m", "The email")}
     delete m
     return msubject
 end tell'''
@@ -3232,7 +3319,7 @@ end tell'''
 
 @mcp.tool()
 async def mark_as_junk(entry_id: str) -> str:
-    """Move an email to the Junk Email folder.
+    """Move an email to the Junk Email folder of its own account.
 
     Args:
         entry_id: The numeric ID of the email.
@@ -3247,7 +3334,7 @@ async def mark_as_junk(entry_id: str) -> str:
     script = f'''tell application "Microsoft Outlook"
     set m to message id {eid}
     set msubject to subject of m
-    move m to junk mail
+    {_junk_lines("m")}
     return msubject
 end tell'''
     try:
@@ -3271,9 +3358,10 @@ async def bulk_update_emails(entry_ids: list[str], action: str, value: str = "")
     Args:
         entry_ids: The numeric IDs of the emails.
         action: One of mark_read, mark_unread, move (value = target folder),
-            delete (to Deleted Items), junk, flag (value = optional ISO due
+            delete (to Deleted Items; emails already there are listed as
+            failed, not removed permanently), junk, flag (value = optional ISO due
             date), complete_flag, clear_flag, add_category, remove_category
-            (value = category names separated by semicolons), set_importance
+            (value = category names separated by semicolons or commas), set_importance
             (value = high, normal or low).
         value: The argument the action needs, see above.
 
@@ -3297,9 +3385,9 @@ async def bulk_update_emails(entry_ids: list[str], action: str, value: str = "")
             setup = folder_lines("destRef", value)
             body = "        move m to destRef"
         elif action == "delete":
-            body = "        delete m"
+            body = _trash_guard_lines("folder of m", "account of m", "The email") + "\n        delete m"
         elif action == "junk":
-            body = "        move m to junk mail"
+            body = _junk_lines("m")
         elif action in ("flag", "complete_flag", "clear_flag"):
             kind = {"flag": "flag", "complete_flag": "complete", "clear_flag": "clear"}[action]
             prelude, body = _flag_lines("m", kind, value if action == "flag" else "", "", "")
@@ -3359,6 +3447,9 @@ async def search_contacts(query: str, count: int = 10) -> str:
 
     For people in the organization who are not saved as contacts, use
     resolve_names (the Exchange directory) instead.
+
+    Email addresses are searched only when no contact's name or company
+    matches: that scan reads every contact and is slower.
 
     Args:
         query: Text to find in the name, company or an email address.
@@ -3550,24 +3641,25 @@ async def sync_mail(account: str = "") -> str:
     to start now.
 
     Args:
-        account: Optional. Email of the Exchange account. Default: all
-            Exchange accounts.
+        account: Optional. Email address or name of the account (Exchange,
+            IMAP or POP). Default: all accounts.
 
     Returns:
         Confirmation with how many accounts were asked to sync.
     """
-    if account.strip():
-        body = (exchange_account_lines("acct", account)
-                + "\n    sync acct\n    return \"1\"")
-    else:
-        body = '''set n to 0
-    repeat with a in exchange accounts
-        sync (contents of a)
-        set n to n + 1
-    end repeat
-    return n as text'''
+    wanted = escape(account.strip())
+    match = f'(email address of aRef) is "{wanted}" or (name of aRef) is "{wanted}"' if wanted else "true"
     script = f'''tell application "Microsoft Outlook"
-    {body}
+    set n to 0
+    repeat with a in (exchange accounts & imap accounts & pop accounts)
+        set aRef to contents of a
+        if {match} then
+            sync aRef
+            set n to n + 1
+        end if
+    end repeat
+    if n is 0 and "{wanted}" is not "" then error "Account not found: {wanted}"
+    return n as text
 end tell'''
     try:
         n = (await bridge.run(script)).strip()

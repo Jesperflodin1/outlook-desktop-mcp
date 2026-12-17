@@ -163,8 +163,37 @@ def test_delete_and_junk(fake):
     bridge = fake("S")
     run(server_mac.delete_email("4"))
     run(server_mac.mark_as_junk("4"))
-    assert "delete m" in bridge.scripts[0] and "permanently" not in bridge.scripts[0]
-    assert "move m to junk mail" in bridge.scripts[1]
+    delete, junk = bridge.scripts
+    assert "delete m" in delete and "permanently delete" not in delete
+    # Deleting what is already in Deleted Items would be permanent: refused
+    # first, also inside subfolders of Deleted Items.
+    assert delete.index("deleted items of (account of m)") < delete.index("delete m")
+    assert "set walkRef to container of walkRef" in delete
+    # `junk mail` alone is the default account's folder.
+    assert "set junkRef to junk mail of (account of m)" in junk and "move m to junkRef" in junk
+
+
+@pytest.mark.parametrize("folder", ["Saapuneet", "Inkorg/POCUS"])
+def test_folder_tools_check_builtin_folders_by_id(fake, folder):
+    # Built-in folders in a language FOLDER_MAP lacks are found by name.
+    bridge = fake("X" + DELIM + "0")
+    run(server_mac.rename_folder(folder, "Y"))
+    run(server_mac.delete_folder(folder))
+    for script, verb in zip(bridge.scripts, ("renamed", "deleted")):
+        assert "set end of builtinIds to id of (inbox of guardAcct)" in script
+        assert "set end of builtinIds to id of (root folder of guardAcct)" in script
+        assert f'error "Built-in folders cannot be {verb}"' in script
+    assert "deleted items of (account of f)" in bridge.scripts[1]
+
+
+def test_bulk_delete_refuses_items_in_deleted_items(fake):
+    bridge = fake(SECTION_DELIM)
+    run(server_mac.bulk_update_emails(["1"], "delete"))
+    script = bridge.scripts[0]
+    # The guard's error lands in the per-email `on error`, so it is reported
+    # as failed for that email only.
+    assert script.index("deleted items of (account of m)") < script.index("delete m")
+    assert script.index("on error errMsg") > script.index("delete m")
 
 
 def test_bulk_update_reports_successes_and_failures(fake):
@@ -184,7 +213,7 @@ def test_bulk_update_reports_successes_and_failures(fake):
     ("flag", "2026-12-20", "set due date of m to flagDue"),
     ("clear_flag", "", "set todo flag of m to not flagged"),
     ("set_importance", "low", "set priority of m to priority low"),
-    ("junk", "", "move m to junk mail"),
+    ("junk", "", "set junkRef to junk mail of (account of m)"),
 ])
 def test_bulk_actions(fake, action, value, snippet):
     bridge = fake(SECTION_DELIM)
@@ -224,6 +253,27 @@ def test_notes(fake):
 
 
 def test_sync(fake):
-    bridge = fake("2")
-    assert "2 account" in run(server_mac.sync_mail())
-    assert "sync (contents of a)" in bridge.scripts[0]
+    bridge = fake("3")
+    assert "3 account" in run(server_mac.sync_mail())
+    assert "(exchange accounts & imap accounts & pop accounts)" in bridge.scripts[0]
+    assert "if true then" in bridge.scripts[0] and "sync aRef" in bridge.scripts[0]
+    run(server_mac.sync_mail('a@b.se" & x'))
+    assert '(email address of aRef) is "a@b.se\\" & x"' in bridge.scripts[1]
+    assert 'error "Account not found: ' in bridge.scripts[1]
+
+
+def test_list_flagged_skips_messages_gone_since_first_query(fake):
+    rec = DELIM.join(["101", "S", "a@b.se", "A", "2026-12-15T10:00:00", "true", "0"]) + RECORD_DELIM
+    bridge = fake(rec, "")
+    result = json.loads(run(server_mac.list_flagged()))
+    second = bridge.scripts[1]
+    assert second.index("try\n            set m to message id mid") < second.index("todo flag of m")
+    assert result[0]["flag"] == "" and result[0]["due_date"] is None
+
+
+def test_instructions_name_the_organize_tools():
+    # CLAUDE.md: a new capability category must be named in `instructions`.
+    text = server_mac.mcp.instructions
+    for word in ("Categories, flags and importance", "bulk_update_emails", "mark as junk",
+                 "create, rename and delete mail", "Contacts and notes", "sync"):
+        assert word in text
