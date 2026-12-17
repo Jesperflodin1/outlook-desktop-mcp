@@ -260,12 +260,12 @@ Each tool constructs a single AppleScript that fetches all needed data in one `o
 
 **Large folders.** A `whose` filter makes Outlook load every message of the folder: about 20 a second, all kept in memory. On an Inbox of 103 000 messages, it ran for over ten minutes and grew Outlook past 40 GB. Above 20 000 messages, filters and searches (`unread_only`, dates, `sender`, `search_emails`, `read_email`'s `subject_search`, `list_flagged`) therefore query Outlook's own database instead. That is `Outlook.sqlite` in the Outlook profile, opened read-only. It answers for the whole folder in under a second, and AppleScript then fetches only the matching messages. There, subjects are matched without their `RE:`/`SV:` prefix, and `search_body` matches only the start of the body (Outlook's preview). The first time, macOS may ask to allow access to data from other apps.
 
-The database schema is Outlook's own and can change. If the database cannot be read, or its message count disagrees with Outlook's, the server falls back to AppleScript and refuses filters on such folders rather than hang Outlook. Settings:
+Each Outlook profile has its own database. The server uses one only after Outlook confirms an anchor message from it: the folder's newest message must have the same ID, folder and received time. So the database of a profile Outlook is not running is never trusted, even with a matching message count. The database schema is Outlook's own and can change. If no database can be confirmed or read, the server falls back to AppleScript and refuses filters on such folders rather than hang Outlook. Settings:
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `OUTLOOK_MCP_FILTER_FOLDER_LIMIT` | `20000` | Folders above this many messages are filtered through the database |
-| `OUTLOOK_MCP_DB` | the "Main Profile" database | Path to another `Outlook.sqlite`, or `off` to never use the database |
+| `OUTLOOK_MCP_DB` | every profile's database, checked against Outlook | Path to one `Outlook.sqlite` to use, or `off` to never use the database |
 | `OUTLOOK_MCP_SCRIPT_TIMEOUT` | `120` | Seconds before an AppleScript call is given up |
 
 ## Install from Source
