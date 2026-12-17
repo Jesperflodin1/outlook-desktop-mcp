@@ -602,19 +602,31 @@ async def send_draft(entry_id: str) -> str:
         return _error(str(e))
     # The dialog text is built from AppleScript variables, never from the
     # script source, so a subject or file name cannot inject AppleScript.
-    # Each value is collapsed to one short line (a subject with line breaks
-    # could otherwise fake a "To:" line), recipients and attachments come
-    # before the subject, and if any of them cannot be read, nothing is sent.
-    script = f'''on oneLine(t, maxLen)
+    # Every value becomes one line without invisible direction or zero-width
+    # characters (which could fake a "To:" line or reorder a domain).
+    # Addresses are shown whole: one that is too long or held such
+    # characters sends nothing. File names are shortened in the middle, so
+    # the extension stays. Recipients and attachments come before the
+    # subject, and if any of them cannot be read, nothing is sent.
+    script = f'''on oneLine(t)
     set t to t as text
+    set AppleScript's text item delimiters to {{character id 8203, character id 8204, character id 8205, character id 8206, character id 8207, character id 8234, character id 8235, character id 8236, character id 8237, character id 8238, character id 8294, character id 8295, character id 8296, character id 8297, character id 65279}}
+    set parts to text items of t
+    set AppleScript's text item delimiters to ""
+    set t to parts as text
     set AppleScript's text item delimiters to {{return, linefeed, tab, character id 11, character id 12, character id 133, character id 8232, character id 8233}}
     set parts to text items of t
     set AppleScript's text item delimiters to " "
     set t to parts as text
     set AppleScript's text item delimiters to ""
-    if (length of t) > maxLen then set t to (text 1 thru maxLen of t) & "..."
     return t
 end oneLine
+
+on shortMiddle(t, maxLen)
+    set t to my oneLine(t)
+    if (length of t) > maxLen then set t to (text 1 thru (maxLen - 25) of t) & "..." & (text -22 thru -1 of t)
+    return t
+end shortMiddle
 
 tell application "Microsoft Outlook"
     set m to message id {eid}
@@ -627,8 +639,12 @@ tell application "Microsoft Outlook"
         repeat with r in (recipients of m)
             try
                 set eaRec to email address of r
-                set prompt to prompt & return & "  " & (my oneLine(address of eaRec, 80))
-                set shown to shown + 1
+                set addr to address of eaRec
+                set cleanAddr to my oneLine(addr)
+                if cleanAddr is addr and (length of addr) ≤ 254 then
+                    set prompt to prompt & return & "  " & addr
+                    set shown to shown + 1
+                end if
             end try
         end repeat
         if shown is not rcptCount or rcptCount is 0 then return "NOT_CONFIRMED"
@@ -636,12 +652,12 @@ tell application "Microsoft Outlook"
         set prompt to prompt & return & "Attachments:"
         repeat with a in (attachments of m)
             try
-                set prompt to prompt & return & "  " & (my oneLine(name of a, 80))
+                set prompt to prompt & return & "  " & (my shortMiddle(name of a, 80))
                 set shown to shown + 1
             end try
         end repeat
         if shown is not attCount then return "NOT_CONFIRMED"
-        set prompt to prompt & return & "Subject: " & (my oneLine(msubject, 120))
+        set prompt to prompt & return & "Subject: " & (my shortMiddle(msubject, 120))
         activate
         try
             set answer to display dialog prompt buttons {{"Cancel", "Send"}} default button "Cancel" cancel button "Cancel" with title "Outlook MCP: send with attachments?" with icon caution giving up after {CONFIRM_TIMEOUT}
@@ -4456,6 +4472,241 @@ end tell'''
         return f"Error searching contacts: {e}"
 
 
+# Contact fields: argument name -> AppleScript property. All are text.
+_CONTACT_FIELDS = {
+    "first_name": "first name", "last_name": "last name", "middle_name": "middle name",
+    "nickname": "nickname", "title": "title", "suffix": "suffix",
+    "company": "company", "job_title": "job title", "department": "department",
+    "office": "office", "mobile": "mobile number", "business_phone": "business phone number",
+    "other_business_phone": "other business phone number", "home_phone": "home phone number",
+    "other_home_phone": "other home phone number", "business_fax": "business fax number",
+    "home_fax": "home fax number", "pager": "pager number", "assistant_phone": "assistant phone number",
+    "business_street": "business street address", "business_city": "business city",
+    "business_state": "business state", "business_zip": "business zip",
+    "business_country": "business country", "home_street": "home street address",
+    "home_city": "home city", "home_state": "home state", "home_zip": "home zip",
+    "home_country": "home country", "business_web_page": "business web page",
+    "home_web_page": "home web page", "spouse": "spouse",
+}
+# Dates (birthday, anniversary, custom dates) are left out: Outlook 16 for
+# Mac stores whatever date AppleScript sets on a contact as another one
+# (1990-05-17 became 2022-10-11, in its vCard too), and reads them back as
+# unreliably.
+_EMAIL_TYPES = ("work", "home", "other")
+
+
+def _contact_lines(var: str, values: dict, emails: str, notes: str) -> tuple[str, str]:
+    """(prelude, lines) setting a contact's fields. values maps argument
+    names from _CONTACT_FIELDS to new values; emails is "a@b.se;
+    home:c@d.se" (type work unless prefixed home: or other:)."""
+    prelude, lines = "", ""
+    for key, value in values.items():
+        if key not in _CONTACT_FIELDS:
+            raise ValueError(f"Unknown contact field: {key}. Known: " + ", ".join(_CONTACT_FIELDS))
+        lines += f'    set {_CONTACT_FIELDS[key]} of {var} to "{escape(str(value).strip())}"\n'
+    if emails.strip():
+        records = []
+        for item in [x.strip() for x in emails.split(";") if x.strip()]:
+            kind, sep, address = item.partition(":")
+            if not sep or kind.strip().lower() not in _EMAIL_TYPES:
+                kind, address = "work", item
+            records.append(f'{{address:"{escape(address.strip())}", type:{kind.strip().lower()}}}')
+        lines += f"    set email addresses of {var} to {{{', '.join(records)}}}\n"
+    if notes:
+        lines += f'    set note of {var} to "{escape(text_to_html(notes))}"\n'
+    return prelude, lines
+
+
+@mcp.tool()
+async def get_contact(entry_id: str) -> str:
+    """Read everything saved about a contact: names, company, every phone
+    number, email address and postal address, web pages and notes.
+
+    Args:
+        entry_id: The numeric ID of the contact (from search_contacts).
+
+    Returns:
+        JSON with the contact's fields that have a value.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    reads = []
+    for key, prop in [("display_name", "display name"), *_CONTACT_FIELDS.items()]:
+        reads.append(f'''    set v to ""
+    try
+        set v to {prop} of c
+    end try
+    if v is missing value then set v to ""
+    set output to output & "{key}" & "{DELIM}" & v & "{RECORD_DELIM}"''')
+    reads_text = "\n".join(reads)
+    script = f'''tell application "Microsoft Outlook"
+    set c to contact id {eid}
+    set output to ""
+{reads_text}
+    set v to ""
+    try
+        set eaList to email addresses of c
+        repeat with e in eaList
+            set eRec to contents of e
+            set v to v & (address of eRec) & "|" & ((type of eRec) as text) & ";"
+        end repeat
+    end try
+    set output to output & "emails" & "{DELIM}" & v & "{RECORD_DELIM}"
+    set v to ""
+    try
+        set v to plain text note of c
+    end try
+    if v is missing value then set v to ""
+    set output to output & "notes" & "{DELIM}" & v & "{RECORD_DELIM}"
+    set v to ""
+    try
+        set catList to category of c
+        repeat with k in catList
+            set kRec to contents of k
+            set v to v & (name of kRec) & ";"
+        end repeat
+    end try
+    set output to output & "categories" & "{DELIM}" & v
+    return output
+end tell'''
+    try:
+        result = {"entry_id": str(eid)}
+        for record in (await bridge.run(script)).split(RECORD_DELIM):
+            key, _, value = record.partition(DELIM)
+            value = _clean(value)
+            if not key.strip() or not value:
+                continue
+            key = key.strip()
+            if key == "emails":
+                result[key] = [{"address": a, "type": t.replace(" address", "")}
+                               for a, _, t in (x.partition("|") for x in value.split(";") if x.strip())]
+            elif key == "categories":
+                result[key] = [c for c in value.split(";") if c.strip()]
+            elif key == "notes":
+                result[key] = _truncate(value)
+            else:
+                result[key] = value
+        return json.dumps(result, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error reading contact: {e}"
+
+
+@mcp.tool()
+async def create_contact(
+    first_name: str = "",
+    last_name: str = "",
+    emails: str = "",
+    company: str = "",
+    job_title: str = "",
+    mobile: str = "",
+    business_phone: str = "",
+    notes: str = "",
+    fields: dict[str, str] | None = None,
+) -> str:
+    """Save a new contact in Outlook's default address book.
+
+    Args:
+        first_name, last_name, company, job_title, mobile, business_phone:
+            The most used fields.
+        emails: Email addresses separated by semicolons; prefix one with
+            "home:" or "other:" for that type (default work).
+        notes: Notes about the contact (plain text).
+        fields: Any other fields, as a dictionary: middle_name, nickname,
+            title, suffix, department, office, other_business_phone,
+            home_phone, other_home_phone, business_fax, home_fax, pager,
+            assistant_phone, business_street, business_city,
+            business_state, business_zip, business_country, home_street,
+            home_city, home_state, home_zip, home_country,
+            business_web_page, home_web_page, spouse. Birthdays cannot be
+            set: Outlook for Mac stores dates set this way wrongly.
+    Returns:
+        JSON with the new contact's entry_id and display name.
+    """
+    values = {k: v for k, v in (("first_name", first_name), ("last_name", last_name),
+                                ("company", company), ("job_title", job_title), ("mobile", mobile),
+                                ("business_phone", business_phone)) if v}
+    values.update(fields or {})
+    if not (values.get("first_name") or values.get("last_name") or values.get("company") or emails.strip()):
+        return _error("Give at least a name, a company or an email address")
+    try:
+        prelude, lines = _contact_lines("c", values, emails, notes)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''{prelude}tell application "Microsoft Outlook"
+    set c to make new contact
+{lines}    set dn to ""
+    try
+        set dn to display name of c
+    end try
+    return ((id of c) as text) & "{DELIM}" & dn
+end tell'''
+    try:
+        cid, _, name = (await bridge.run(script)).partition(DELIM)
+        return json.dumps({"status": "created", "entry_id": cid.strip(), "name": _clean(name)},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error creating contact: {e}"
+
+
+@mcp.tool()
+async def update_contact(
+    entry_id: str,
+    first_name: str = "",
+    last_name: str = "",
+    emails: str = "",
+    company: str = "",
+    job_title: str = "",
+    mobile: str = "",
+    business_phone: str = "",
+    notes: str = "",
+    fields: dict[str, str] | None = None,
+) -> str:
+    """Change a contact. Only the arguments given are changed; an empty
+    string leaves a field as it is. To empty a field, give it in `fields`
+    with an empty value.
+
+    Args:
+        entry_id: The numeric ID of the contact (from search_contacts).
+        emails: Replaces all email addresses (see create_contact for the
+            format).
+        notes: Replaces the notes.
+        first_name, last_name, company, job_title, mobile, business_phone,
+        fields: As for create_contact.
+    Returns:
+        JSON with the contact's entry_id and display name after the change.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    values = {k: v for k, v in (("first_name", first_name), ("last_name", last_name),
+                                ("company", company), ("job_title", job_title), ("mobile", mobile),
+                                ("business_phone", business_phone)) if v}
+    values.update(fields or {})
+    try:
+        prelude, lines = _contact_lines("c", values, emails, notes)
+    except ValueError as e:
+        return _error(str(e))
+    if not lines:
+        return _error("Nothing to change: give at least one field")
+    script = f'''{prelude}tell application "Microsoft Outlook"
+    set c to contact id {eid}
+{lines}    set dn to ""
+    try
+        set dn to display name of c
+    end try
+    return dn
+end tell'''
+    try:
+        name = await bridge.run(script)
+        return json.dumps({"status": "updated", "entry_id": str(eid), "name": _clean(name)},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error updating contact: {e}"
+
+
 @mcp.tool()
 async def list_notes(query: str = "", count: int = 20) -> str:
     """List Outlook notes, newest first, with a short preview.
@@ -4552,6 +4803,73 @@ end tell'''
                           indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error creating note: {e}"
+
+
+
+@mcp.tool()
+async def update_note(entry_id: str, title: str = "", body: str = "", append: str = "") -> str:
+    """Change an Outlook note: its title, its text, or add text at the end.
+
+    Args:
+        entry_id: The numeric ID of the note (from list_notes).
+        title: New title.
+        body: New text, replacing the old (plain text).
+        append: Text to add at the end, keeping the old text.
+
+    Returns:
+        JSON with the note's entry_id and title after the change.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    if body and append:
+        return _error("Give body or append, not both")
+    lines = ""
+    if title.strip():
+        lines += f'    set name of n to "{escape(title.strip())}"\n'
+    if body:
+        lines += f'    set content of n to "{escape(text_to_html(body))}"\n'
+    if append:
+        lines += f'    set content of n to (content of n) & "{escape(text_to_html(append))}"\n'
+    if not lines:
+        return _error("Nothing to change: give title, body or append")
+    script = f'''tell application "Microsoft Outlook"
+    set n to note id {eid}
+{lines}    return name of n
+end tell'''
+    try:
+        name = await bridge.run(script)
+        return json.dumps({"status": "updated", "entry_id": str(eid), "title": _clean(name)},
+                          indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error updating note: {e}"
+
+
+@mcp.tool()
+async def delete_note(entry_id: str) -> str:
+    """Delete an Outlook note. Confirm with the user first.
+
+    Args:
+        entry_id: The numeric ID of the note (from list_notes).
+
+    Returns:
+        Confirmation with the note's title.
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    script = f'''tell application "Microsoft Outlook"
+    set n to note id {eid}
+    set ntitle to name of n
+    delete n
+    return ntitle
+end tell'''
+    try:
+        return f"Note deleted: '{_clean(await bridge.run(script))}'"
+    except Exception as e:
+        return f"Error deleting note: {e}"
 
 
 @mcp.tool()

@@ -139,8 +139,8 @@ def test_open_in_outlook(fake, item_type, ref):
 
 # Exchange Online order: internal hops at the top, the edge's verdict, then
 # the hop where the mail arrived from outside, then the sender's own hops.
-GOOD = """Received: from AM0PR02CA0001.eurprd02.prod.outlook.com by DB9PR02MB1.eurprd02.prod.outlook.com; Wed, 17 Dec 2026 09:00:02 +0000\r\
-Received: from AM2PEPF0001.eurprd05.prod.outlook.com by AM0PR02CA0001.outlook.office365.com; Wed, 17 Dec 2026 09:00:01 +0000\r\
+GOOD = """Received: from AM0PR02CA0001.eurprd02.prod.outlook.com (::1) by DB9PR02MB1.eurprd02.prod.outlook.com; Wed, 17 Dec 2026 09:00:02 +0000\r\
+Received: from AM2PEPF0001.eurprd05.prod.outlook.com (2603:10a6:20b:659::19) by AM0PR02CA0001.outlook.office365.com; Wed, 17 Dec 2026 09:00:01 +0000\r\
 Authentication-Results: spf=pass (sender IP is 1.2.3.4) smtp.mailfrom=x.se; dkim=pass\r\
  (signature was verified) header.d=x.se;dmarc=pass action=none header.from=x.se;compauth=pass reason=100\r\
 Received: from mail.x.se (1.2.3.4) by AM2PEPF0001.mail.protection.outlook.com; Wed, 17 Dec 2026 09:00:00 +0000\r\
@@ -198,6 +198,9 @@ def test_the_accounts_own_authserv_id_is_trusted():
               "From: a@x.se\n")
     assert mail_headers.analyse(icloud, "me.com")["authentication"]["verified"]
     assert not mail_headers.analyse(icloud.replace("icloud.com", "evil.example"), "me.com")["authentication"]["verified"]
+    # Exact names only: another *.icloud.com host is not trusted.
+    other = icloud.replace("spf.icloud.com", "x.icloud.com").replace("dkim-verifier.icloud.com", "y.icloud.com")
+    assert not mail_headers.analyse(other, "me.com")["authentication"]["verified"]
 
 
 def test_results_are_read_per_rfc_8601():
@@ -242,6 +245,21 @@ def test_send_draft_not_confirmed(fake):
     assert "Not sent" in result and "still in Drafts" in result
 
 
+def test_a_helo_name_cannot_make_a_hop_internal():
+    # The sender calls itself an Exchange Online host, but the receiving
+    # server recorded its real address.
+    spoofed = ("Received: from AM0PR02CA0001.eurprd02.prod.outlook.com (5.6.7.8) by "
+               "AM2PEPF0001.mail.protection.outlook.com\n"
+               "Authentication-Results: spf=pass; dmarc=pass header.from=bank.se\n"
+               "From: Bank <info@bank.se>\n")
+    assert not mail_headers.analyse(spoofed)["authentication"]["verified"]
+    assert mail_headers._internal_hop("from a (::1) by b", "microsoft")
+    assert mail_headers._internal_hop("from a (host [10.1.2.3]) by b", "x.se")
+    assert mail_headers._internal_hop("from a (2603:10a6:20b::5) by b", "microsoft")
+    assert not mail_headers._internal_hop("from a (2603:10a6:20b::5) by b", "google")
+    assert not mail_headers._internal_hop("from a by b", "microsoft")  # nothing recorded
+
+
 def test_a_forged_verdict_directly_below_the_entry_hop_is_unverified():
     forged = ("Received: from mail.evil.example (5.6.7.8) by AM2PEPF0001.mail.protection.outlook.com\n"
               "Authentication-Results: spf=pass; dkim=pass; dmarc=pass header.from=bank.se\n"
@@ -275,8 +293,11 @@ def test_send_draft_dialog_cannot_be_faked_by_the_subject(fake):
     bridge = fake("NOT_CONFIRMED")
     run(server_mac.send_draft("9"))
     script = bridge.scripts[0]
-    assert script.startswith("on oneLine(t, maxLen)")
-    assert "my oneLine(msubject, 120)" in script and "my oneLine(address of eaRec, 80)" in script
+    assert script.startswith("on oneLine(t)")
+    assert "my shortMiddle(msubject, 120)" in script and "my shortMiddle(name of a, 80)" in script
+    # An address is shown whole, and only if cleaning changed nothing.
+    assert "if cleanAddr is addr and (length of addr) ≤ 254 then" in script
+    assert "character id 8238" in script  # right-to-left override is removed
     # Recipients and attachments come first; an unreadable one sends nothing.
     assert script.index('"To:"') < script.index('"Subject: "')
     assert "if shown is not rcptCount or rcptCount is 0 then return \"NOT_CONFIRMED\"" in script

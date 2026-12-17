@@ -10,14 +10,18 @@ as verified when the user's own mail system wrote it:
 - it appears above the entry hop: each server adds its headers at the top,
   so reading from the top, the user's servers' headers end with the first
   Received line where a server of the receiving organisation took the mail
-  from a host that is not demonstrably its own. Everything below that line,
-  or below a Received line by an unknown host, came from outside; or
-- its authserv-id is one a known provider uses for the user's account
-  (Google, iCloud): RFC 8601 has receivers delete incoming
+  from a host that is not demonstrably its own. A hop is its own only when
+  the address the receiving server recorded for the sender (not the
+  sender's self-chosen HELO name) is private, loopback, or in the
+  provider's own network. Everything below the entry hop, or below a
+  Received line by an unknown host, came from outside; or
+- its authserv-id is exactly one a known provider uses for the user's
+  account (Google, iCloud): RFC 8601 has receivers delete incoming
   Authentication-Results carrying their own authserv-id, and these
   providers do, so such a header cannot come from outside.
 Other verdicts are reported as unverified.
 """
+import ipaddress
 import re
 from email.utils import getaddresses, parseaddr
 
@@ -57,8 +61,17 @@ _FAMILIES = {
 }
 _INTERNAL = (".localdomain", ".local", ".internal", ".lan", ".localhost")
 # authserv-ids of providers that delete incoming headers carrying them,
-# trusted only for accounts of that provider.
-_AUTHSERV_IDS = {"google": ("mx.google.com",), "apple": (".icloud.com",)}
+# trusted only for accounts of that provider. Exact names, no suffixes.
+_AUTHSERV_IDS = {
+    "google": ("mx.google.com",),
+    "apple": ("spf.icloud.com", "dkim-verifier.icloud.com", "dmarc.icloud.com", "bimi.icloud.com"),
+}
+# The providers' own networks: a hop from there is internal to them.
+_NETWORKS = {
+    "microsoft": [ipaddress.ip_network("2603:1000::/24")],
+    "google": [ipaddress.ip_network("2002:a05::/32")],
+    "apple": [ipaddress.ip_network("17.0.0.0/8")],
+}
 # Public suffixes of two labels: an organisation there is three labels.
 _TWO_LABEL_SUFFIXES = {
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
@@ -89,9 +102,29 @@ def _by_host(received: str) -> str:
     return m.group(1) if m else ""
 
 
-def _from_host(received: str) -> str:
-    m = re.match(r"\s*from\s+([^\s;()]+)", _strip_comments(received), re.I)
-    return m.group(1) if m else ""
+def _recorded_ip(received: str):
+    """The sender address the receiving server recorded: the comment after
+    the `from` name, as "(1.2.3.4)", "(host [1.2.3.4])" or "(::1)"."""
+    m = re.match(r"\s*from\s+\S+\s*\(([^)]*)\)", received, re.I)
+    if not m:
+        return None
+    inner = m.group(1).strip()
+    bracket = re.search(r"\[([0-9a-fA-F:.]+)\]", inner)
+    candidate = bracket.group(1) if bracket else inner.split()[0] if inner else ""
+    try:
+        return ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+
+
+def _internal_hop(received: str, org: str) -> bool:
+    """Whether the server recorded a sender inside the organisation."""
+    ip = _recorded_ip(received)
+    if ip is None:
+        return False
+    if ip.is_private or ip.is_loopback or ip.is_link_local:
+        return True
+    return any(ip in net for net in _NETWORKS.get(org, ()))
 
 
 def _strip_comments(text: str) -> str:
@@ -151,8 +184,7 @@ def _authserv_trusted(value: str, provider: str) -> bool:
     if not provider or not head or "=" in head:
         return False
     sid = head.split()[0].lower().rstrip(".")
-    return any(sid == known or (known.startswith(".") and sid.endswith(known))
-               for known in _AUTHSERV_IDS.get(provider, ()))
+    return sid in _AUTHSERV_IDS.get(provider, ())
 
 
 def analyse(raw: str, account_domain: str = "") -> dict:
@@ -183,7 +215,7 @@ def analyse(raw: str, account_domain: str = "") -> dict:
                 foreign.append((name, value))
                 continue
             own.append((name, value))
-            if _org(_from_host(value)) != org:
+            if not _internal_hop(value, org):
                 inside = False  # the entry hop: everything below came from outside
             continue
         (own if inside else foreign).append((name, value))
