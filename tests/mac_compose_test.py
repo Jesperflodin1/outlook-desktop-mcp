@@ -253,12 +253,29 @@ def test_a_helo_name_cannot_make_a_hop_internal():
                "Authentication-Results: spf=pass; dmarc=pass header.from=bank.se\n"
                "From: Bank <info@bank.se>\n")
     assert not mail_headers.analyse(spoofed)["authentication"]["verified"]
-    assert mail_headers._internal_hop("from a (::1) by b", "microsoft")
+    assert mail_headers._internal_hop("from a (::1) by b", "apple")
     assert mail_headers._internal_hop("from a (relay.x.se [10.1.2.3]) by b", "x.se")
     assert not mail_headers._internal_hop("from a (host [10.1.2.3]) by b", "x.se")  # rDNS not its own
-    assert mail_headers._internal_hop("from a (2603:10a6:20b::5) by b", "microsoft")
+    # A provider's public cloud proves nothing: anyone can rent an address there.
     assert not mail_headers._internal_hop("from a (2603:10a6:20b::5) by b", "google")
-    assert not mail_headers._internal_hop("from a by b", "microsoft")  # nothing recorded
+    assert not mail_headers._internal_hop("from a by b", "apple")  # nothing recorded
+
+
+def test_exchange_online_trust_ends_at_its_inbound_edge():
+    edge = "Received: from x (2603:1030::5) by AM2PEPF0001.mail.protection.outlook.com\n"
+    # Even from an Azure address, the edge hop is where outside mail entered.
+    forged = (edge + "Received: from y (::1) by AM0PR.prod.outlook.com\n"
+              "Authentication-Results: spf=pass; dmarc=pass\nFrom: a@b.se\n")
+    assert not mail_headers.analyse(forged)["authentication"]["verified"]
+    # A non-Microsoft Received line above the edge: nothing is trusted.
+    above = ("Received: from a (::1) by DB9PR.prod.outlook.com\n"
+             "Received: from b (::1) by mx.evil.example\n"
+             "Authentication-Results: spf=pass\n" + edge + "From: a@b.se\n")
+    assert not mail_headers.analyse(above)["authentication"]["verified"]
+    # Without an edge line (mail inside the tenant), nothing is positional.
+    inside = ("Received: from a (::1) by DB9PR.prod.outlook.com\n"
+              "Authentication-Results: spf=pass\nFrom: a@b.se\n")
+    assert not mail_headers.analyse(inside)["authentication"]["verified"]
 
 
 def test_a_forged_verdict_directly_below_the_entry_hop_is_unverified():
@@ -334,7 +351,7 @@ def test_private_address_alone_is_no_proof_outside_known_providers():
     assert not mail_headers._internal_hop(natted.splitlines()[0][10:], "corp.se")
     own = "from relay.corp.se (relay.corp.se [10.1.2.3]) by mail.corp.se"
     assert mail_headers._internal_hop(own, "corp.se")
-    assert mail_headers._internal_hop("from a (10.1.2.3) by b", "microsoft")
+    assert mail_headers._internal_hop("from a (10.1.2.3) by b", "google")
 
 
 def test_dialog_accepts_only_printable_ascii_addresses(fake):
@@ -343,3 +360,45 @@ def test_dialog_accepts_only_printable_ascii_addresses(fake):
     script = bridge.scripts[0]
     assert "on printableAscii(t)" in script and "if c < 33 or c > 126 then return false" in script
     assert "if (length of addr) ≤ 254 and my printableAscii(addr) then" in script
+
+
+@pytest.mark.parametrize("received,expected", [
+    # A HELO-like word in the recorded name is no HELO comment: the
+    # server's "name [ip]" wins over the sender's [10.0.0.1].
+    ("from [10.0.0.1] (helo.evil.example [5.6.7.8]) by mx.google.com", ("helo.evil.example", "5.6.7.8")),
+    ("from x (ehlo-gw.example [5.6.7.8]) by y", ("ehlo-gw.example", "5.6.7.8")),
+    ("from mail.evil (relay.x [5.6.7.8]:25 helo=[10.0.0.1]) by y", ("relay.x", "5.6.7.8")),
+    ("from [10.0.0.1] (HELO evil) by y", ("", None)),  # the literal only after "helo="
+    ("from x (please helo=[10.0.0.1]) by y", ("", None)),  # not at the start
+])
+def test_helo_is_recognised_only_by_its_exact_syntax(received, expected):
+    rdns, ip = mail_headers.recorded_source(received)
+    assert (rdns, None if ip is None else str(ip)) == expected
+
+
+def test_helo_named_host_is_not_an_internal_hop():
+    hop = "from [10.0.0.1] (helo.evil.example [5.6.7.8]) by mx.google.com"
+    assert not mail_headers._internal_hop(hop, "google")
+
+
+@pytest.mark.parametrize("call,var", [
+    (lambda: server_mac.forward_email("5", "a@b.se", send=True), "fwdMsg"),
+    (lambda: server_mac.reply_email("5", "Hej", send=True), "replyMsg"),
+])
+def test_a_message_carrying_attachments_is_never_sent_directly(fake, call, var):
+    # Forwarding a draft that has attachments (or any email with them) must
+    # not skip the confirmation dialog: the outgoing message is checked.
+    bridge = fake("S" + DELIM + "77" + DELIM + "true")
+    result = json.loads(run(call()))
+    script = bridge.scripts[0]
+    check = f"if (count of attachments of {var}) > 0 then"
+    assert check in script and script.index(check) < script.index(f"    send {var}")
+    assert script.index(f"move {var} to drafts") < script.index(f"    send {var}")
+    assert result["status"] == "draft_saved" and "send_draft" in result["note"]
+
+
+def test_a_message_without_attachments_is_still_sent(fake):
+    fake("S" + DELIM + "0" + DELIM + "false")
+    assert "Forwarded" in run(server_mac.forward_email("5", "a@b.se", send=True))
+    fake("S" + DELIM + "0" + DELIM + "false")
+    assert "Reply sent" in run(server_mac.reply_email("5", "Hej", send=True))

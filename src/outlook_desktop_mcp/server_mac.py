@@ -1423,6 +1423,22 @@ end tell'''
 # TOOL 7: reply_email / forward_email
 # =====================================================================
 
+def _send_or_hold_lines(var: str, send: bool) -> str:
+    """Send the message in `var`, unless it carries attachments: those (a
+    forwarded email's, an attached draft's, or added ones) are kept as a
+    draft that only send_draft sends, after the user confirms. Sets
+    `resultId` and `heldForReview`."""
+    if not send:
+        return "    set heldForReview to false\n" + _finish_lines(var, False)
+    return (f"    set heldForReview to false\n"
+            f"    if (count of attachments of {var}) > 0 then\n"
+            f"{_finish_lines(var, False)}"
+            f"        set heldForReview to true\n"
+            f"    else\n"
+            f"{_finish_lines(var, True)}"
+            f"    end if\n")
+
+
 def _finish_lines(var: str, send: bool) -> str:
     """Send the message in `var`, or keep it in the Drafts folder.
 
@@ -1491,18 +1507,22 @@ async def reply_email(
     set m to message id {eid}
     set msubject to subject of m
     set replyMsg to reply to m opening window false reply to all {all_flag}
-{_prepend_body_lines("replyMsg", body)}{attach}{_finish_lines("replyMsg", send)}    return msubject & "{DELIM}" & (resultId as text)
+{_prepend_body_lines("replyMsg", body)}{attach}{_send_or_hold_lines("replyMsg", send)}    return msubject & "{DELIM}" & (resultId as text) & "{DELIM}" & (heldForReview as text)
 end tell'''
 
     try:
         raw = await bridge.run(script)
-        subject, _, draft_id = raw.partition(DELIM)
-        if send:
+        subject, _, rest = raw.partition(DELIM)
+        draft_id, _, held = rest.partition(DELIM)
+        held = held.strip() == "true"
+        if send and not held:
             return f"Reply sent to '{subject}' (reply_all={reply_all})"
         result = {"status": "draft_saved", "entry_id": draft_id.strip(),
                   "in_reply_to": subject, "reply_all": reply_all}
         if files:
-            result.update(attachments=[Path(f).name for f in files], note=_ATTACHMENT_NOTE)
+            result["attachments"] = [Path(f).name for f in files]
+        if files or held:
+            result["note"] = _ATTACHMENT_NOTE
         return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error replying to email: {e}"
@@ -1521,7 +1541,8 @@ async def forward_email(
 
     Sends the forward (send=true, default) or saves it in the Drafts folder
     (send=false). Prefer send=false unless the user has explicitly asked for
-    it to be sent.
+    it to be sent. A forward that carries attachments is always saved as a
+    draft: send_draft sends it once the user confirms in a dialog.
 
     Args:
         entry_id: The numeric ID of the email to forward.
@@ -1550,18 +1571,22 @@ async def forward_email(
     set m to message id {eid}
     set msubject to subject of m
     set fwdMsg to forward m opening window false
-{_recipient_lines("fwdMsg", to, "to recipient")}{_recipient_lines("fwdMsg", cc, "cc recipient")}{_prepend_body_lines("fwdMsg", body)}{attach}{_finish_lines("fwdMsg", send)}    return msubject & "{DELIM}" & (resultId as text)
+{_recipient_lines("fwdMsg", to, "to recipient")}{_recipient_lines("fwdMsg", cc, "cc recipient")}{_prepend_body_lines("fwdMsg", body)}{attach}{_send_or_hold_lines("fwdMsg", send)}    return msubject & "{DELIM}" & (resultId as text) & "{DELIM}" & (heldForReview as text)
 end tell'''
 
     try:
         raw = await bridge.run(script)
-        subject, _, draft_id = raw.partition(DELIM)
-        if send:
+        subject, _, rest = raw.partition(DELIM)
+        draft_id, _, held = rest.partition(DELIM)
+        held = held.strip() == "true"
+        if send and not held:
             return f"Forwarded '{subject}' to {to}"
         result = {"status": "draft_saved", "entry_id": draft_id.strip(),
                   "forwarded": subject, "to": to}
         if files:
-            result.update(attachments=[Path(f).name for f in files], note=_ATTACHMENT_NOTE)
+            result["attachments"] = [Path(f).name for f in files]
+        if files or held:
+            result["note"] = _ATTACHMENT_NOTE
         return json.dumps(result, indent=2, ensure_ascii=False)
     except Exception as e:
         return f"Error forwarding email: {e}"

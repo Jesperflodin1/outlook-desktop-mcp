@@ -10,15 +10,17 @@ as verified when the user's own mail system wrote it:
 - it appears above the entry hop: each server adds its headers at the top,
   so reading from the top, the user's servers' headers end with the first
   Received line where a server of the receiving organisation took the mail
-  from a host that is not demonstrably its own. A hop is its own only when
-  the address the receiving server recorded for the sender (never the
-  sender's self-chosen HELO name) is, for Microsoft, Google or Apple,
-  private, loopback or in the provider's own network; for any other
-  organisation, private or loopback with a recorded reverse-DNS name of
-  its own (a NAT or proxy can make outside mail arrive from a private
-  address). An ambiguous Received line counts as the entry hop.
-  Everything below the entry hop, or below a Received line by an unknown
-  host, came from outside; or
+  from a host that is not demonstrably its own. For Exchange Online that
+  is the topmost Received line by its inbound edge, *.mail.protection.
+  outlook.com (every line above it must be Microsoft's). Elsewhere a hop
+  is the organisation's own only when the address the receiving server
+  recorded for the sender (never the sender's HELO name) is private or
+  loopback, and, outside Google and Apple, its recorded reverse-DNS name
+  is the organisation's too (a NAT or proxy can make outside mail arrive
+  from a private address). A provider's public cloud ranges prove
+  nothing: anyone can rent an address there. An ambiguous Received line
+  counts as the entry hop. Everything below the entry hop, or below a
+  Received line by an unknown host, came from outside; or
 - its authserv-id is exactly one a known provider uses for the user's
   account (Google, iCloud): RFC 8601 has receivers delete incoming
   Authentication-Results carrying their own authserv-id, and these
@@ -70,12 +72,9 @@ _AUTHSERV_IDS = {
     "google": ("mx.google.com",),
     "apple": ("spf.icloud.com", "dkim-verifier.icloud.com", "dmarc.icloud.com", "bimi.icloud.com"),
 }
-# The providers' own networks: a hop from there is internal to them.
-_NETWORKS = {
-    "microsoft": [ipaddress.ip_network("2603:1000::/24")],
-    "google": [ipaddress.ip_network("2002:a05::/32")],
-    "apple": [ipaddress.ip_network("17.0.0.0/8")],
-}
+# Exchange Online's inbound edge: everything above its Received line is
+# written by Microsoft.
+_EOP_EDGE = ".mail.protection.outlook.com"
 # Public suffixes of two labels: an organisation there is three labels.
 _TWO_LABEL_SUFFIXES = {
     "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
@@ -106,8 +105,11 @@ def _by_host(received: str) -> str:
     return m.group(1) if m else ""
 
 
-_HELO = re.compile(r"\b(?:helo|ehlo)\b", re.I)
 _SOURCE = re.compile(r"(?:(\S+)\s+)?\[([0-9a-fA-F:.]+)\]")
+# HELO text by its exact syntax only: qmail's "HELO x" and Exim's "helo=x"
+# at the start, or Exim's "[ip] helo=x" / "name [ip]:port helo=x".
+_HELO_ONLY = re.compile(r"(?:helo|ehlo)[=\s]", re.I)
+_EXIM_HELO = re.compile(r"(?:(\S+)\s+)?\[([0-9a-fA-F:.]+)\](?::\d+)?\s+helo=", re.I)
 
 
 def _ip(text: str):
@@ -121,28 +123,30 @@ def recorded_source(received: str) -> tuple[str, object]:
     """(reverse-DNS name or "", address) the receiving server recorded for
     the sender, or ("", None) when that cannot be read unambiguously.
 
-    Only strict forms count: a comment that is exactly an address
-    ("(1.2.3.4)", Exchange's "(::1)"), or "(name [1.2.3.4])". A comment
-    with HELO/EHLO holds the sender's own words: Exim's "([1.2.3.4]
-    helo=x)" counts only for the part before helo=, qmail's "(HELO x)" is
-    skipped, and with Exim's "from [1.2.3.4] (helo=x)" the literal counts.
+    Only strict forms count, tried first: a comment that is exactly an
+    address ("(1.2.3.4)", Exchange's "(::1)") or "(name [1.2.3.4])" (a
+    HELO-like word inside the name changes nothing). HELO text, the
+    sender's own words, is recognised by its exact syntax: Exim's
+    "([1.2.3.4] helo=x)" counts for its address, qmail's "(HELO x)" is
+    skipped, and Exim's "from [1.2.3.4] (helo=x)" uses the literal only
+    when the first comment starts with "helo=". Anything else is ambiguous.
     """
     m = re.match(r"\s*from\s+(\S+)((?:\s*\([^()]*\))*)", received, re.I)
     if not m:
         return "", None
     token, comments = m.group(1), re.findall(r"\(([^()]*)\)", m.group(2))
     for i, comment in enumerate(c.strip() for c in comments):
-        if _HELO.search(comment):
-            before = _HELO.split(comment, 1)[0].strip()
-            if before and (found := _SOURCE.fullmatch(before)) and (ip := _ip(found.group(2))):
-                return found.group(1) or "", ip
-            if i == 0 and token.startswith("[") and (ip := _ip(token)):
-                return "", ip
-            continue
         if ip := _ip(comment):
             return "", ip
-        if (found := _SOURCE.fullmatch(comment)) and (ip := _ip(found.group(2))):
+        if ((found := _SOURCE.fullmatch(comment)) and (ip := _ip(found.group(2)))
+                and (found.group(1) or "").lower() not in ("helo", "ehlo")):
             return found.group(1) or "", ip
+        if (found := _EXIM_HELO.match(comment)) and (ip := _ip(found.group(2))):
+            return found.group(1) or "", ip
+        if _HELO_ONLY.match(comment):
+            if i == 0 and comment[:5].lower() == "helo=" and token.startswith("[") and (ip := _ip(token)):
+                return "", ip
+            continue
         return "", None  # some other comment: ambiguous
     return "", None
 
@@ -150,12 +154,9 @@ def recorded_source(received: str) -> tuple[str, object]:
 def _internal_hop(received: str, org: str) -> bool:
     """Whether the receiving server recorded a sender inside `org`."""
     rdns, ip = recorded_source(received)
-    if ip is None:
+    if ip is None or not (ip.is_private or ip.is_loopback):
         return False
-    if org in _NETWORKS:
-        return (ip.is_private or ip.is_loopback or ip.is_link_local
-                or any(ip in net for net in _NETWORKS[org]))
-    return (ip.is_private or ip.is_loopback) and bool(rdns) and _org(rdns) == org
+    return org in ("google", "apple") or (bool(rdns) and _org(rdns) == org)
 
 
 def _strip_comments(text: str) -> str:
@@ -208,6 +209,21 @@ def _domain(address: str) -> str:
     return parseaddr(address)[1].rpartition("@")[2].lower()
 
 
+def _split_at_eop_edge(headers):
+    """(own, foreign) for Exchange Online: own ends with the topmost
+    Received line by its inbound edge, if every Received line above it is
+    Microsoft's; otherwise nothing is own."""
+    for i, (name, value) in enumerate(headers):
+        if name != "received":
+            continue
+        by = _by_host(value).lower().rstrip(".")
+        if _org(by) != "microsoft":
+            break
+        if by.endswith(_EOP_EDGE):
+            return headers[:i + 1], headers[i + 1:]
+    return [], list(headers)
+
+
 def _authserv_trusted(value: str, provider: str) -> bool:
     """Whether the header's authserv-id is one `provider` strips from
     incoming mail."""
@@ -237,19 +253,22 @@ def analyse(raw: str, account_domain: str = "") -> dict:
     # from the top, where the organisation's server took the mail from a
     # host that is not demonstrably its own. A Received line by an unknown
     # host ends them too, before it.
-    own, foreign = [], []
-    inside = bool(org)
-    for name, value in headers:
-        if name == "received" and inside:
-            if _org(_by_host(value)) != org:
-                inside = False
-                foreign.append((name, value))
+    if org == "microsoft":
+        own, foreign = _split_at_eop_edge(headers)
+    else:
+        own, foreign = [], []
+        inside = bool(org)
+        for name, value in headers:
+            if name == "received" and inside:
+                if _org(_by_host(value)) != org:
+                    inside = False
+                    foreign.append((name, value))
+                    continue
+                own.append((name, value))
+                if not _internal_hop(value, org):
+                    inside = False  # the entry hop: everything below came from outside
                 continue
-            own.append((name, value))
-            if not _internal_hop(value, org):
-                inside = False  # the entry hop: everything below came from outside
-            continue
-        (own if inside else foreign).append((name, value))
+            (own if inside else foreign).append((name, value))
 
     def collect(block, trusted_only=False):
         results: dict[str, list[str]] = {}
