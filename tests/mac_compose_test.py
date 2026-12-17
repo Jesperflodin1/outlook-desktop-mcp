@@ -95,7 +95,7 @@ def test_send_email_with_attachment_saves_a_draft(files, fake):
     assert "make new attachment at newMsg with properties {file:attachFile1}" in script
     assert "send newMsg" not in script
     assert result["status"] == "draft_saved" and result["attachments"] == ["rapport.pdf"]
-    assert "send_draft" in result["note"]
+    assert "never sent" in result["note"] and "from Outlook" in result["note"]
 
 
 def test_send_email_without_attachment_still_sends(fake):
@@ -226,23 +226,22 @@ def test_get_email_headers(fake):
     assert "no headers" in run(server_mac.get_email_headers("5"))
 
 
-# --- send_draft asks the user before sending attachments -------------------------------
+# --- send_draft never sends attachments: the user does, from Outlook ------------------
 
-def test_send_draft_confirms_attachments_with_the_user(fake):
+def test_send_draft_sends_a_draft_without_attachments(fake):
     bridge = fake("SENT" + DELIM + "Rapport")
     assert "Draft sent: 'Rapport'" in run(server_mac.send_draft("9"))
     script = bridge.scripts[0]
-    assert "if attCount > 0 then" in script and "display dialog prompt" in script
-    assert 'cancel button "Cancel"' in script and 'default button "Cancel"' in script
-    assert script.index("display dialog") < script.index("    send m")
-    # The dialog text is built from variables, never from the subject.
-    assert "Rapport" not in script
+    check = 'if (count of attachments of m) > 0 then return "HAS_ATTACHMENTS'
+    assert check in script and script.index(check) < script.index("    send m")
+    assert "display dialog" not in script
 
 
-def test_send_draft_not_confirmed(fake):
-    fake("NOT_CONFIRMED")
-    result = run(server_mac.send_draft("9"))
-    assert "Not sent" in result and "still in Drafts" in result
+def test_send_draft_leaves_a_draft_with_attachments_for_the_user(fake):
+    fake("HAS_ATTACHMENTS" + DELIM + "Rapport")
+    result = json.loads(run(server_mac.send_draft("9")))
+    assert "Not sent" in result["error"] and "still in Drafts" in result["error"]
+    assert "from Outlook" in result["error"]
 
 
 def test_a_helo_name_cannot_make_a_hop_internal():
@@ -307,19 +306,6 @@ def test_two_label_public_suffixes():
     assert mail_headers._org("AM0PR02.outlook.office365.com") == mail_headers._org("x.prod.outlook.com")
 
 
-def test_send_draft_dialog_cannot_be_faked_by_the_subject(fake):
-    bridge = fake("NOT_CONFIRMED")
-    run(server_mac.send_draft("9"))
-    script = bridge.scripts[0]
-    assert script.startswith("on oneLine(t)")
-    assert "my shortMiddle(msubject, 120)" in script and "my shortMiddle(name of a, 80)" in script
-    assert "character id 8238" in script  # right-to-left override is removed
-    # Recipients and attachments come first; an unreadable one sends nothing.
-    assert script.index('"To:"') < script.index('"Subject: "')
-    assert "if shown is not rcptCount or rcptCount is 0 then return \"NOT_CONFIRMED\"" in script
-    assert "if shown is not attCount then return \"NOT_CONFIRMED\"" in script
-
-
 @pytest.mark.parametrize("received,expected", [
     ("from a (::1) by b", ("", "::1")),
     ("from x (unknown [17.111.110.43]) by y", ("unknown", "17.111.110.43")),
@@ -354,14 +340,6 @@ def test_private_address_alone_is_no_proof_outside_known_providers():
     assert mail_headers._internal_hop("from a (10.1.2.3) by b", "google")
 
 
-def test_dialog_accepts_only_printable_ascii_addresses(fake):
-    bridge = fake("NOT_CONFIRMED")
-    run(server_mac.send_draft("9"))
-    script = bridge.scripts[0]
-    assert "on printableAscii(t)" in script and "if c < 33 or c > 126 then return false" in script
-    assert "if (length of addr) ≤ 254 and my printableAscii(addr) then" in script
-
-
 @pytest.mark.parametrize("received,expected", [
     # A HELO-like word in the recorded name is no HELO comment: the
     # server's "name [ip]" wins over the sender's [10.0.0.1].
@@ -387,14 +365,14 @@ def test_helo_named_host_is_not_an_internal_hop():
 ])
 def test_a_message_carrying_attachments_is_never_sent_directly(fake, call, var):
     # Forwarding a draft that has attachments (or any email with them) must
-    # not skip the confirmation dialog: the outgoing message is checked.
+    # not send them: the outgoing message is checked, and kept as a draft.
     bridge = fake("S" + DELIM + "77" + DELIM + "true")
     result = json.loads(run(call()))
     script = bridge.scripts[0]
     check = f"if (count of attachments of {var}) > 0 then"
     assert check in script and script.index(check) < script.index(f"    send {var}")
     assert script.index(f"move {var} to drafts") < script.index(f"    send {var}")
-    assert result["status"] == "draft_saved" and "send_draft" in result["note"]
+    assert result["status"] == "draft_saved" and "from Outlook" in result["note"]
 
 
 def test_a_message_without_attachments_is_still_sent(fake):

@@ -115,7 +115,7 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 |------|:-------:|:-----:|-------------|
 | `send_email` | yes | yes | Send an email with To/CC/BCC, plain text or HTML body; on macOS with attachments (then saved as a draft) |
 | `save_draft` | — | yes | Save a new email in Drafts without sending, for review; with attachments |
-| `send_draft` | — | yes | Send a message saved as a draft; one with attachments only after the user confirms it in a dialog |
+| `send_draft` | — | yes | Send a message saved as a draft; never one with attachments, which the user sends from Outlook |
 | `list_emails` | yes | yes | List recent emails from any folder; on macOS also filter by date range, sender, attachments, category or @-mention, in any account |
 | `read_email` | yes | yes | Read full email content by entry ID or subject search |
 | `search_emails` | yes | yes | Search subjects (Windows: and bodies); on macOS optionally bodies, date range, sender, attachments, category or @-mention |
@@ -143,9 +143,9 @@ names, and `Parent/Child` paths as `list_folders` reports them.
 Attachments may be any regular file given by its absolute path, except
 hidden ones (a name starting with `.`, folders macOS flags hidden such as
 `/private`, and `~/Library`, `/Library` and `/System`) and files over 25 MB.
-An email with attachments is always saved as a draft, and `send_draft` sends
-it only after the user clicks Send in a dialog that lists its recipients and
-attachments; the model cannot answer that dialog.
+An email with attachments is always saved as a draft and is never sent by the
+server, not even by `send_draft`: the user reviews it and sends it from
+Outlook (`open_in_outlook` opens it).
 
 ### Whole mailbox (macOS)
 
@@ -293,7 +293,6 @@ Each Outlook profile has its own database. The server uses one only after Outloo
 | `OUTLOOK_MCP_DB` | every profile's database, checked against Outlook | Path to one `Outlook.sqlite` to use, or `off` to never use the database |
 | `OUTLOOK_MCP_SCRIPT_TIMEOUT` | `120` | Seconds before an AppleScript call is given up |
 | `OUTLOOK_MCP_MAX_ATTACHMENT_MB` | `25` | Largest file that may be attached |
-| `OUTLOOK_MCP_CONFIRM_TIMEOUT` | `300` | Seconds the send-with-attachments dialog waits before cancelling |
 
 ## Install from Source
 

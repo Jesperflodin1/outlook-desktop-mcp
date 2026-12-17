@@ -175,9 +175,84 @@ def test_list_reminders(fake, monkeypatch):
     monkeypatch.setattr(server_mac, "_collect_events", events)
     task = DELIM.join(["5", "Ring", (now + timedelta(hours=1)).isoformat(), ""]) + RECORD_DELIM
     old_task = DELIM.join(["6", "Gammal", (now - timedelta(days=1)).isoformat(), ""]) + RECORD_DELIM
-    bridge = fake("1" + DELIM + "15" + RECORD_DELIM + "9" + DELIM + "60" + RECORD_DELIM, task + old_task)
+    bridge = fake("", "1" + DELIM + "15" + RECORD_DELIM + "9" + DELIM + "60" + RECORD_DELIM, task + old_task)
     result = json.loads(run(server_mac.list_reminders(days=3)))
     assert [(r["type"], r["entry_id"]) for r in result["reminders"]] == [
         ("task", "5"), ("event", "1"), ("event", "3")]
-    assert "repeat with eidRef in {1, 2, 9}" in bridge.scripts[0]
+    assert "reminder time > 10080" in bridge.scripts[0]
+    assert "repeat with eidRef in {1, 2, 9}" in bridge.scripts[1]
     assert "need Outlook's database" in result["note"]  # the tests run without it
+
+
+def test_an_event_reminder_weeks_ahead_is_found(fake, monkeypatch):
+    # Starts in 20 days, reminder 19 days before: due tomorrow.
+    now = datetime.now().replace(microsecond=0)
+    start = (now + timedelta(days=20)).isoformat()
+    windows = []
+
+    async def events(ws, we, count, *args, **kw):
+        windows.append((ws, we))
+        return [{"entry_id": "4", "subject": "Kongress", "start": start}] if ws <= now + timedelta(days=20) <= we else []
+    monkeypatch.setattr(server_mac, "_collect_events", events)
+    offset = 19 * 24 * 60
+    past = (now - timedelta(days=60)).isoformat()
+    fake(DELIM.join([str(offset), "false", start]) + RECORD_DELIM
+         + DELIM.join(["40000", "false", past]) + RECORD_DELIM,  # long over: no window
+         "4" + DELIM + str(offset) + RECORD_DELIM, "")
+    result = json.loads(run(server_mac.list_reminders(days=7)))
+    assert [(r["entry_id"], r["reminder_at"]) for r in result["reminders"]] == [
+        ("4", (now + timedelta(days=1)).isoformat())]
+    assert len(windows) == 2 and windows[1][0] - windows[0][0] == timedelta(days=19)
+
+
+def test_event_reminder_windows_are_merged_and_series_always_count(fake):
+    now = datetime(2026, 12, 18, 9, 0)
+    until = now + timedelta(days=7)
+    fake(DELIM.join(["11520", "true", "2020-01-06T09:00:00"]) + RECORD_DELIM  # 8 days, a series
+         + DELIM.join(["30000", "true", "2021-01-01T09:00:00"]) + RECORD_DELIM)
+    notes = []
+    windows = run(server_mac._event_reminder_windows(now, until, notes))
+    # The 8-day window overlaps the first one, which looks 7 days further.
+    assert windows == [(now, until + timedelta(days=8)),
+                       (now + timedelta(minutes=30000), until + timedelta(minutes=30000))]
+    assert not notes
+
+
+def test_event_reminder_windows_report_a_failed_lookup(monkeypatch):
+    class Failing:
+        async def run(self, script, timeout=None):
+            raise RuntimeError("boom")
+    monkeypatch.setattr(server_mac, "bridge", Failing())
+    notes = []
+    now = datetime(2026, 12, 18, 9, 0)
+    assert run(server_mac._event_reminder_windows(now, now + timedelta(days=7), notes)) == [
+        (now, now + timedelta(days=14))]
+    assert "could not be checked" in notes[0]
+
+
+def test_email_reminders_are_filtered_by_time_before_any_cap(fake, monkeypatch):
+    from types import SimpleNamespace
+    now = datetime.now().replace(microsecond=0)
+    calls = []
+
+    async def from_db(query, scope, flt, limit):
+        calls.append((flt, limit))
+        return object(), SimpleNamespace(ids=list(range(1, 302)))
+
+    async def no_events(*args, **kw):
+        return []
+    monkeypatch.setattr(server_mac, "_collect_events", no_events)
+    monkeypatch.setattr(server_mac.outlook_db, "candidates", lambda: ["db"])
+    monkeypatch.setattr(server_mac, "_from_database", from_db)
+    monkeypatch.setattr(server_mac, "MAX_EMAIL_REMINDERS", 300)
+    due = (now + timedelta(hours=5)).isoformat()
+    bridge = fake("", "", DELIM.join(["7", "Faktura", due, ""]) + RECORD_DELIM, "")
+    result = json.loads(run(server_mac.list_reminders(days=2)))
+    assert calls[0][1] == 301 and calls[0][0].has_reminder
+    # Oldest emails are still read, in batches, and the time is compared in Outlook.
+    batches = [s for s in bridge.scripts if "repeat with midRef in" in s]
+    assert len(batches) == 2 and "{1, 2, 3," in batches[0] and "300}" in batches[1]
+    assert "301" not in batches[1]
+    assert "mremDate ≥ remFrom and mremDate ≤ remUntil" in batches[0]
+    assert [(r["type"], r["entry_id"]) for r in result["reminders"]] == [("email", "7")]
+    assert "Only the 300 most recently received" in result["note"]
