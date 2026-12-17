@@ -3160,24 +3160,34 @@ def _trash_guard_lines(folder_expr: str, acct_expr: str, what: str) -> str:
 
     Outlook's delete moves an item to Deleted Items; on an item that is
     already there it removes it for good, which the delete tools promise
-    not to do. Fails closed: when the account's Deleted Items cannot be
-    found (On My Computer has no account), nothing is deleted.
+    not to do. Fails closed: nothing is deleted unless the walk up the
+    folder chain reaches the account's root folder without passing Deleted
+    Items (On My Computer has no account, so its items are refused).
     """
     return f'''set trashId to missing value
+    set rootId to missing value
     try
         set trashId to id of (deleted items of ({acct_expr}))
+        set rootId to id of (root folder of ({acct_expr}))
     end try
-    if trashId is missing value then error "Cannot find the Deleted Items folder of {what.lower()}'s account (e.g. On My Computer), so it is not deleted. Delete it in Outlook."
+    if trashId is missing value or rootId is missing value then error "Cannot find the Deleted Items folder of {what.lower()}'s account (e.g. On My Computer), so it is not deleted. Delete it in Outlook."
     set walkRef to {folder_expr}
+    set reachedRoot to false
     repeat 50 times
         if walkRef is missing value then exit repeat
-        if (id of walkRef) = trashId then error "{what} is already in Deleted Items, where deleting removes it permanently. Do that in Outlook if it is intended."
+        set walkId to id of walkRef
+        if walkId = trashId then error "{what} is already in Deleted Items, where deleting removes it permanently. Do that in Outlook if it is intended."
+        if walkId = rootId then
+            set reachedRoot to true
+            exit repeat
+        end if
         try
             set walkRef to container of walkRef
         on error
             exit repeat
         end try
-    end repeat'''
+    end repeat
+    if not reachedRoot then error "Cannot check whether {what.lower()} is in Deleted Items, so it is not deleted. Delete it in Outlook."'''
 
 
 def _junk_lines(item: str) -> str:
