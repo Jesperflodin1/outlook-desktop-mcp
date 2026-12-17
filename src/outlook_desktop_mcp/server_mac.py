@@ -337,9 +337,9 @@ async def _ui_list_messages(bridge_obj, count: int = 10) -> list[dict]:
 def _new_message_script(to: str, subject: str, body: str, cc: str, bcc: str,
                         html_body: str, send: bool) -> str:
     # Outlook for Mac has no "html content" property: `content` takes HTML
-    # and renders it as such.
-    content_prop = (f'content:"{escape(html_body)}"' if html_body
-                    else f'content:"{escape(body)}"')
+    # and renders it as such, so a plain-text body is converted first.
+    content = html_body or (text_to_html(body) if body else "")
+    content_prop = f'content:"{escape(content)}"'
     recipients = (_recipient_lines("newMsg", to, "to recipient")
                   + _recipient_lines("newMsg", cc, "cc recipient")
                   + _recipient_lines("newMsg", bcc, "bcc recipient"))
@@ -369,12 +369,12 @@ async def send_email(
         to: One or more recipient email addresses, separated by semicolons.
             Example: "alice@example.com" or "alice@example.com; bob@example.com"
         subject: The email subject line.
-        body: The plain-text body of the email. If html_body is also provided,
-            both are set and Outlook will prefer the HTML version.
+        body: The plain-text body of the email; line breaks are kept.
+            Ignored when html_body is given.
         cc: Optional. CC recipients, separated by semicolons.
         bcc: Optional. BCC recipients, separated by semicolons.
-        html_body: Optional. HTML-formatted body. When provided, Outlook renders
-            the email as HTML. The plain-text body serves as fallback.
+        html_body: Optional. HTML-formatted body. When provided, it is used
+            instead of body and Outlook renders the email as HTML.
 
     Returns:
         A confirmation message with subject and recipients, or an error.
@@ -1782,7 +1782,7 @@ def _event_props(subject: str, start: str, end: str, location: str, body: str,
     if location:
         props += f', location:"{escape(location)}"'
     if body:
-        props += f', content:"{escape(body)}"'
+        props += f', content:"{escape(text_to_html(body))}"'
     if all_day:
         props += ", all day flag:true"
     if reminder_minutes and int(reminder_minutes) > 0:
@@ -1973,7 +1973,7 @@ async def update_event(
     if location:
         set_lines += f'    set location of e to "{escape(location)}"\n'
     if body:
-        set_lines += f'    set content of e to "{escape(body)}"\n'
+        set_lines += f'    set content of e to "{escape(text_to_html(body))}"\n'
     if reminder_minutes is not None and int(reminder_minutes) >= 0:
         if int(reminder_minutes) == 0:
             set_lines += "    set has reminder of e to false\n"
@@ -2433,7 +2433,7 @@ async def create_task(
         except ValueError as e:
             return _error(str(e))
     if body:
-        props += f', content:"{escape(body)}"'
+        props += f', content:"{escape(text_to_html(body))}"'
 
     script = f'''tell application "Microsoft Outlook"
     set newTask to make new task with properties {{{props}}}

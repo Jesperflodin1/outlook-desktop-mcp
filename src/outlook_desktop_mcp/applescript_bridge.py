@@ -10,6 +10,8 @@ import asyncio
 import logging
 import os
 
+from outlook_desktop_mcp.utils.applescript_helpers import redact_delimiters
+
 logger = logging.getLogger("outlook_desktop_mcp.applescript_bridge")
 
 
@@ -70,7 +72,8 @@ class AppleScriptBridge:
             )
 
         if proc.returncode != 0:
-            err = stderr.decode("utf-8", errors="replace").strip()
+            # osascript can quote a value from the script, delimiters included.
+            err = redact_delimiters(stderr.decode("utf-8", errors="replace").strip())
             raise RuntimeError(f"AppleScript error: {err}")
 
         return stdout.decode("utf-8", errors="replace").strip()
