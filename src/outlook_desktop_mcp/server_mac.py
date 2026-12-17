@@ -39,7 +39,7 @@ from outlook_desktop_mcp.utils.applescript_helpers import (
 )
 from outlook_desktop_mcp.utils import outlook_db
 from outlook_desktop_mcp.utils.links import extract_links, list_unsubscribe
-from outlook_desktop_mcp.utils.outlook_db import FLAG_COMPLETED, FLAGGED, MessageFilter
+from outlook_desktop_mcp.utils.outlook_db import FLAG_COMPLETED, FLAGGED, MessageFilter, Scope
 from outlook_desktop_mcp.utils.recurrence import expand_series
 from datetime import datetime, timedelta
 
@@ -817,28 +817,47 @@ end tell'''
     return (await bridge.run(script)).strip() == "OK"
 
 
-async def _large_folder_ids(folder: str, account: str, flt: MessageFilter,
-                            limit: int) -> list[int] | None:
-    """IDs matching `flt` in a folder above FILTER_FOLDER_LIMIT, newest first,
-    from Outlook's database. None for a smaller folder, or when no database
-    can be used: the caller then filters through AppleScript.
+_NEEDS_DB = ("This needs Outlook's own database (Outlook.sqlite), which could not be "
+             "read or does not belong to the profile Outlook is running. AppleScript "
+             "cannot filter by category, attachments or mentions, search all folders, "
+             "follow conversations or count senders.")
 
-    Each profile has its own database, so the IDs are trusted only from a
-    database whose anchor message Outlook confirms (see outlook_db)."""
-    dbs = outlook_db.candidates()
-    if not dbs:
-        return None
-    fid, total = await _probe_folder(folder, account)
-    if total <= FILTER_FOLDER_LIMIT:
-        return None
-    for db in dbs:
-        result = await asyncio.to_thread(outlook_db.message_ids, db, fid, total, flt, limit)
+
+async def _from_database(query, *args):
+    """Run outlook_db.`query`(db, *args) on each profile's database and return
+    (db, result) for the first result whose anchor message Outlook confirms,
+    else None.
+
+    Each profile has its own database: a result is trusted only once Outlook
+    reports its anchor (ID, folder and received time) the same way."""
+    for db in outlook_db.candidates():
+        result = await asyncio.to_thread(query, db, *args)
         if result is None:
             continue
-        if await _anchor_confirmed(fid, result.anchor_id, result.anchor_time):
-            return result.ids
+        if await _anchor_confirmed(result.anchor_folder, result.anchor_id, result.anchor_time):
+            return db, result
         logger.warning("Outlook's database %s is not the running profile's; not using it", db)
     return None
+
+
+async def _large_folder_ids(folder: str, account: str, flt: MessageFilter,
+                            limit: int) -> list[int] | None:
+    """IDs matching `flt` in one folder, newest first, from Outlook's
+    database: for a folder above FILTER_FOLDER_LIMIT, or for a filter only
+    the database can apply. None when AppleScript should filter instead.
+    Raises when the filter needs the database and none can be used."""
+    needs = flt.needs_database()
+    if not outlook_db.candidates():
+        if needs:
+            raise RuntimeError(_NEEDS_DB)
+        return None
+    fid, total = await _probe_folder(folder, account)
+    if total <= FILTER_FOLDER_LIMIT and not needs:
+        return None
+    found = await _from_database(outlook_db.message_ids, fid, total, flt, limit)
+    if found is None and needs:
+        raise RuntimeError(_NEEDS_DB)
+    return None if found is None else found[1].ids
 
 
 async def _query_messages(folder: str, count: int, conditions: list[str],
@@ -848,7 +867,7 @@ async def _query_messages(folder: str, count: int, conditions: list[str],
     clauses) and `flt` describe the same filter: a large folder is filtered
     through Outlook's database with `flt`, a smaller one with `conditions`."""
     count = _count(count)
-    if flt is not None and (conditions or sender.strip()):
+    if flt is not None and (conditions or sender.strip() or flt.needs_database()):
         flt.sender = sender.strip()
         ids = await _large_folder_ids(folder, account, flt, count)
         if ids is not None:
@@ -870,6 +889,9 @@ async def list_emails(
     end_date: str = "",
     sender: str = "",
     account: str = "",
+    has_attachments: bool = False,
+    category: str = "",
+    mentions_me: bool = False,
 ) -> str:
     """List recent emails from a specified Outlook folder.
 
@@ -898,6 +920,11 @@ async def list_emails(
         account: Optional. Email address or name of the account whose
             folder to read (see list_accounts). Default: built-in names such
             as "inbox" mean the default account's folder.
+        has_attachments: Optional. Only emails with attachments.
+        category: Optional. Only emails with this category (see
+            list_categories).
+        mentions_me: Optional. Only emails that @-mention the user.
+            has_attachments, category and mentions_me use Outlook's database.
 
     Returns:
         JSON array of email summary objects.
@@ -909,7 +936,9 @@ async def list_emails(
     if unread_only:
         conditions.insert(0, "is read is false")
     start, end = _date_range(start_date, end_date)
-    flt = MessageFilter(unread_only=unread_only, start=start, end=end)
+    flt = MessageFilter(unread_only=unread_only, start=start, end=end,
+                        has_attachments=has_attachments, category=category,
+                        mentions_me=mentions_me)
 
     try:
         results = await _query_messages(folder, count, conditions, prelude, sender, account, flt)
@@ -918,7 +947,8 @@ async def list_emails(
         # AppleScript-visible mailbox. If an unfiltered inbox query returned
         # nothing, try reading the visible message list via UI scripting.
         if (not results and folder.lower().strip() == "inbox"
-                and not conditions and not sender.strip() and not account.strip()):
+                and not conditions and not sender.strip() and not account.strip()
+                and not flt.needs_database()):
             try:
                 results = await _ui_list_messages(bridge, _count(count))
             except Exception:
@@ -1481,8 +1511,13 @@ async def search_emails(
     end_date: str = "",
     sender: str = "",
     account: str = "",
+    has_attachments: bool = False,
+    category: str = "",
+    mentions_me: bool = False,
 ) -> str:
     """Search for emails in Outlook by text.
+
+    To search every folder and account at once, use search_all_folders.
 
     Matches the subject (case-insensitive substring), and the body too when
     search_body is true. Results are newest first and include entry_id for
@@ -1506,6 +1541,11 @@ async def search_emails(
         account: Optional. Email address or name of the account whose
             folder to read (see list_accounts). Default: built-in names such
             as "inbox" mean the default account's folder.
+        has_attachments: Optional. Only emails with attachments.
+        category: Optional. Only emails with this category (see
+            list_categories).
+        mentions_me: Optional. Only emails that @-mention the user.
+            has_attachments, category and mentions_me use Outlook's database.
 
     Returns:
         JSON array of matching email summaries, or an error.
@@ -1521,7 +1561,9 @@ async def search_emails(
         start, end = _date_range(start_date, end_date)
     except ValueError as e:
         return _error(str(e))
-    flt = MessageFilter(text=query, text_in_body=search_body, start=start, end=end)
+    flt = MessageFilter(text=query, text_in_body=search_body, start=start, end=end,
+                        has_attachments=has_attachments, category=category,
+                        mentions_me=mentions_me)
 
     try:
         results = await _query_messages(folder, count, [text_condition] + date_conds,
@@ -3859,6 +3901,220 @@ end tell'''
         return f"Sync started for {n} account(s)"
     except Exception as e:
         return f"Error starting sync: {e}"
+
+
+# =====================================================================
+# MAILBOX-WIDE TOOLS: every folder, conversations, sender statistics
+# (Outlook's database; see utils/outlook_db.py)
+# =====================================================================
+
+async def _accounts_scope(account: str, include_deleted: bool) -> tuple[Scope, dict[int, str]]:
+    """The mail folders of every account (or of the one named) as a
+    database scope, and the account name of each root folder AppleScript
+    knows. Without an account, the mail roots of accounts AppleScript does
+    not list are included too. Deleted Items and Junk Email are left out
+    unless include_deleted."""
+    wanted = escape(account.strip())
+    keep = (f'(email address of aRef) is "{wanted}" or (name of aRef) is "{wanted}"'
+            if wanted else "true")
+    script = f'''tell application "Microsoft Outlook"
+    set output to ""
+    repeat with a in (exchange accounts & imap accounts & pop accounts)
+        set aRef to contents of a
+        if {keep} then
+            set output to output & (name of aRef) & "{DELIM}" & ((id of root folder of aRef) as text) & "{RECORD_DELIM}"
+        end if
+    end repeat
+    if "{wanted}" is not "" and output is "" then
+        error "Account not found: {wanted}. Use list_accounts to see the accounts."
+    end if
+    return output
+end tell'''
+    names = {}
+    for record in (await bridge.run(script)).split(RECORD_DELIM):
+        p = record.split(DELIM)
+        if len(p) >= 2 and p[1].strip().isdigit():
+            names[int(p[1].strip())] = _clean(p[0])
+    if wanted and not names:
+        raise RuntimeError(f"Account not found: {account.strip()}")
+    return Scope(roots=tuple(names), all_mail_roots=not wanted,
+                 exclude_trash=not include_deleted), names
+
+
+async def _labelled(db, result, names: dict[int, str]) -> list[dict]:
+    """Summaries of result.ids, each with its folder path and account."""
+    summaries = await _messages_by_ids(result.ids)
+    folders = result.folders or {}
+    paths = await asyncio.to_thread(outlook_db.folder_paths, db, set(folders.values()))
+    for r in summaries:
+        root, path, db_name = paths.get(folders.get(int(r["entry_id"]), -1), (None, "", ""))
+        r["folder"] = path
+        r["account"] = names.get(root) or db_name
+    return summaries
+
+
+@mcp.tool()
+async def search_all_folders(
+    query: str = "",
+    sender: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    unread_only: bool = False,
+    has_attachments: bool = False,
+    category: str = "",
+    mentions_me: bool = False,
+    search_body: bool = False,
+    account: str = "",
+    include_deleted: bool = False,
+    count: int = 20,
+) -> str:
+    """Search every mail folder of every account at once, newest first.
+
+    Use this to find an email wherever it was filed. It searches Outlook's
+    own database, which answers for the whole mailbox in about a second.
+    Subjects are matched without their RE:/SV: prefix, and search_body
+    matches only the start of the body (Outlook's preview). All arguments
+    are optional and combine with AND; with none, the newest emails of all
+    folders are listed.
+
+    Args:
+        query: Text to find in the subject (and the start of the body with
+            search_body).
+        sender: Text in the sender's address or name.
+        start_date: Only emails received on or after this date (ISO 8601).
+        end_date: Only emails received on or before this date. A bare date
+            includes the whole day.
+        unread_only: Only unread emails.
+        has_attachments: Only emails with attachments.
+        category: Only emails with this category.
+        mentions_me: Only emails that @-mention the user.
+        search_body: Also match the start of the body.
+        account: Email address or name of one account (see list_accounts).
+            Default: every account and On My Computer.
+        include_deleted: Also search Deleted Items and Junk Email. Default
+            false.
+        count: Maximum results. Default 20, max 200.
+
+    Returns:
+        JSON array of email summaries, each with "folder" (a "Parent/Child"
+        path below the account) and "account".
+    """
+    count = _count(count, default=20, maximum=200)
+    try:
+        start, end = _date_range(start_date, end_date)
+    except ValueError as e:
+        return _error(str(e))
+    flt = MessageFilter(text=query.strip(), text_in_body=search_body, start=start, end=end,
+                        unread_only=unread_only, sender=sender.strip(),
+                        has_attachments=has_attachments, category=category,
+                        mentions_me=mentions_me)
+    if not outlook_db.candidates():
+        return _error(_NEEDS_DB)
+    try:
+        scope, names = await _accounts_scope(account, include_deleted)
+        found = await _from_database(outlook_db.search, scope, flt, count)
+        if found is None:
+            return _error(_NEEDS_DB)
+        return json.dumps(await _labelled(*found, names), indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error searching all folders: {e}"
+
+
+@mcp.tool()
+async def get_thread(entry_id: str, count: int = 50) -> str:
+    """List every email of a conversation, oldest first.
+
+    Finds the messages of the email's conversation in every folder and
+    account: the received ones and the user's own replies in Sent Items.
+    Use read_email on an entry_id for its full text.
+
+    Args:
+        entry_id: The numeric ID of any email in the conversation.
+        count: Maximum emails. Default 50, max 200.
+
+    Returns:
+        JSON array of email summaries, oldest first, each with "folder" and
+        "account".
+    """
+    try:
+        eid = validate_id(entry_id)
+    except ValueError as e:
+        return _error(str(e))
+    count = _count(count, default=50, maximum=200)
+    if not outlook_db.candidates():
+        return _error(_NEEDS_DB)
+    try:
+        scope, names = await _accounts_scope("", include_deleted=True)
+        found = await _from_database(outlook_db.thread, eid, scope, count)
+        if found is None:
+            return _error(f"No email with entry_id {eid} in Outlook's database. " + _NEEDS_DB)
+        thread = await _labelled(*found, names)
+        thread.sort(key=lambda r: (r["received_time"], int(r["entry_id"])))
+        return json.dumps(thread, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error reading the conversation: {e}"
+
+
+@mcp.tool()
+async def mailbox_stats(
+    folder: str = "inbox",
+    account: str = "",
+    all_folders: bool = False,
+    start_date: str = "",
+    end_date: str = "",
+    unread_only: bool = False,
+    count: int = 20,
+) -> str:
+    """Show who fills a folder or the whole mailbox, to help clean it up.
+
+    Lists the senders with the most emails, with how many are unread, have
+    attachments, and how much space they take. To act on a sender, list
+    their emails with search_emails(sender=...) or
+    search_all_folders(sender=...), find an unsubscribe link with
+    get_email_links(newest_entry_id, only_unsubscribe=True), and move or
+    delete them with bulk_update_emails (confirm with the user first).
+
+    Args:
+        folder: The folder to analyse. Default "inbox". Same names and
+            paths as list_emails.
+        account: Optional. Email address or name of the account (see
+            list_accounts).
+        all_folders: Analyse every folder of the account (or of all
+            accounts) instead, except Deleted Items and Junk Email.
+        start_date: Optional. Only emails received on or after this date.
+        end_date: Optional. Only emails received on or before this date.
+        unread_only: Only count unread emails.
+        count: How many senders to list. Default 20, max 200.
+
+    Returns:
+        JSON with messages, size_mb and senders: [{sender, sender_name,
+        messages, unread, with_attachments, size_mb, oldest, newest,
+        newest_entry_id}], most messages first.
+    """
+    count = _count(count, default=20, maximum=200)
+    try:
+        start, end = _date_range(start_date, end_date)
+    except ValueError as e:
+        return _error(str(e))
+    flt = MessageFilter(unread_only=unread_only, start=start, end=end)
+    if not outlook_db.candidates():
+        return _error(_NEEDS_DB)
+    try:
+        if all_folders:
+            scope, _ = await _accounts_scope(account, include_deleted=False)
+            label = f"all folders of {account.strip() or 'every account'}"
+        else:
+            fid, _total = await _probe_folder(folder, account)
+            scope, label = Scope(folder_id=fid), folder
+        found = await _from_database(outlook_db.sender_stats, scope, flt, count)
+        if found is None:
+            return _error(_NEEDS_DB)
+        stats = found[1]
+        return json.dumps({"scope": label, "messages": stats.total,
+                           "size_mb": round(stats.size_bytes / 1_048_576, 1),
+                           "senders": stats.senders}, indent=2, ensure_ascii=False)
+    except Exception as e:
+        return f"Error computing mailbox statistics: {e}"
 
 
 # =====================================================================
