@@ -16,7 +16,6 @@ to the user.
 """
 from __future__ import annotations
 
-import html
 import re
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
@@ -88,7 +87,13 @@ def list_unsubscribe(raw_headers: str) -> dict:
 
 # --- links in the HTML body -------------------------------------------------
 
-_SAFELINKS_HOST = re.compile(r"(^|\.)safelinks\.protection\.outlook\.com$", re.IGNORECASE)
+_SAFELINKS_HOST = re.compile(r"([a-z0-9-]+\.)*safelinks\.protection\.outlook\.com")
+
+# Characters on which urlsplit and browsers disagree: a browser reads "\" as
+# "/" and drops tabs, newlines and control characters, so
+# "https://evil.example\@eur03.safelinks.protection.outlook.com/?url=..." has
+# a Safe Links host for urlsplit but opens evil.example in a browser.
+_AMBIGUOUS_URL_CHARS = re.compile(r"[\\\s\x00-\x1f\x7f]")
 
 
 def unwrap(url: str) -> str:
@@ -97,15 +102,26 @@ def unwrap(url: str) -> str:
     Safe Links carries the original address in its `url` query parameter,
     so it can be read without following the link. Other redirects (a
     sender's own click tracking) cannot be resolved without opening them.
+
+    A sender can write a link that only looks like Safe Links to this
+    parser, so only a plain https URL is unwrapped: no user info before
+    the host, a host of letters, digits, dots and hyphens, no backslash,
+    whitespace or control characters, and exactly one `url` parameter.
+    Anything else is returned unchanged.
     """
+    if _AMBIGUOUS_URL_CHARS.search(url):
+        return url
     try:
         parts = urlsplit(url)
-        if parts.hostname and _SAFELINKS_HOST.search(parts.hostname):
-            inner = parse_qs(parts.query).get("url")
-            if inner and inner[0]:
-                return inner[0]
+        _ = parts.port  # raises ValueError for a port a browser would reject
     except ValueError:
-        pass
+        return url
+    if (parts.scheme != "https" or "@" in parts.netloc or not parts.hostname
+            or not _SAFELINKS_HOST.fullmatch(parts.hostname)):
+        return url
+    inner = parse_qs(parts.query).get("url", [])
+    if len(inner) == 1 and inner[0]:
+        return inner[0]
     return url
 
 
@@ -181,7 +197,10 @@ def extract_links(html_content: str, context_chars: int = 160) -> list[dict]:
     full = "".join(parser.text)
     results = []
     for i, link in enumerate(parser.links, start=1):
-        url = html.unescape(link["href"])
+        # HTMLParser has already decoded the entities in the href once, as a
+        # browser does. Decoding again would turn "&amp;sol;" into "/", so a
+        # link a browser opens on another host could pass as Safe Links.
+        url = link["href"]
         target = unwrap(url)
         text = _squash("".join(link["text"]))
         before = _squash(full[max(0, link["start"] - context_chars):link["start"]])
