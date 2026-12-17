@@ -39,7 +39,7 @@ When the server starts, it checks which operating system it is running on and ta
               │  server.py     │    │  server_mac.py   │
               │  COM Bridge    │    │  AppleScript     │
               │  (30 tools)    │    │  Bridge          │
-              │                │    │  (51 tools)      │
+              │                │    │  (64 tools)      │
               └───────┬────────┘    └────────┬─────────┘
                       |                      |
               OUTLOOK.EXE via         Microsoft Outlook
@@ -113,15 +113,17 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
-| `send_email` | yes | yes | Send an email with To/CC/BCC, plain text or HTML body |
-| `save_draft` | — | yes | Save a new email in Drafts without sending, for review |
-| `send_draft` | — | yes | Send a message saved as a draft |
-| `list_emails` | yes | yes | List recent emails from any folder; on macOS also filter by date range and sender |
+| `send_email` | yes | yes | Send an email with To/CC/BCC, plain text or HTML body; on macOS with attachments (then saved as a draft) |
+| `save_draft` | — | yes | Save a new email in Drafts without sending, for review; with attachments |
+| `send_draft` | — | yes | Send a message saved as a draft; never one with attachments, which the user sends from Outlook |
+| `list_emails` | yes | yes | List recent emails from any folder; on macOS also filter by date range, sender, attachments, category or @-mention, in any account |
 | `read_email` | yes | yes | Read full email content by entry ID or subject search |
-| `search_emails` | yes | yes | Search subjects (Windows: and bodies); on macOS optionally bodies, date range and sender |
-| `reply_email` | yes | yes | Reply or reply-all, preserving the thread; on macOS `send=false` saves a draft |
-| `forward_email` | — | yes | Forward with attachments; `send=false` saves a draft |
+| `search_emails` | yes | yes | Search subjects (Windows: and bodies); on macOS optionally bodies, date range, sender, attachments, category or @-mention |
+| `reply_email` | yes | yes | Reply or reply-all, preserving the thread; on macOS `send=false` saves a draft, and attachments can be added |
+| `forward_email` | — | yes | Forward with attachments, and more can be added; `send=false` saves a draft |
 | `get_email_links` | — | yes | Link targets (Safe Links unwrapped) with surrounding text, and the List-Unsubscribe headers; opens nothing |
+| `get_email_headers` | — | yes | Sender authentication (SPF, DKIM, DMARC, verified against the receiving server), route, spam score and phishing warnings |
+| `open_in_outlook` | — | yes | Open an email, draft, event, task, contact or note in its own Outlook window |
 | `mark_as_read` | yes | yes | Mark a specific email as read |
 | `mark_as_unread` | yes | yes | Mark a specific email as unread |
 | `move_email` | yes | yes | Move an email to Archive, Trash, or any folder |
@@ -138,6 +140,23 @@ On macOS, folder arguments accept the English keywords (`inbox`, `sent`,
 Danish and German names of those folders (e.g. `Inkorg`), custom folder
 names, and `Parent/Child` paths as `list_folders` reports them.
 
+Attachments may be any regular file given by its absolute path, except
+hidden ones (a name starting with `.`, folders macOS flags hidden such as
+`/private`, and `~/Library`, `/Library` and `/System`) and files over 25 MB.
+An email with attachments is always saved as a draft and is never sent by the
+server, not even by `send_draft`: the user reviews it and sends it from
+Outlook (`open_in_outlook` opens it).
+
+### Whole mailbox (macOS)
+
+These use Outlook's own database (see *Large folders* below).
+
+| Tool | Windows | macOS | Description |
+|------|:-------:|:-----:|-------------|
+| `search_all_folders` | — | yes | Search every folder of every account at once; each result names its folder and account |
+| `get_thread` | — | yes | Every email of a conversation, oldest first, from all folders including Sent Items |
+| `mailbox_stats` | — | yes | The senders with the most email in a folder or the whole mailbox, with unread, attachment and size totals, for cleaning up |
+
 ### Calendar
 
 | Tool | Windows | macOS | Description |
@@ -145,23 +164,26 @@ names, and `Parent/Child` paths as `list_folders` reports them.
 | `list_calendars` | — | yes | List calendars with IDs and event counts |
 | `list_events` | yes | yes | List events within a date range; on macOS recurring meetings are expanded into occurrences |
 | `get_event` | yes | yes | Read full event details by entry ID |
-| `create_event` | yes | yes | Create a personal calendar appointment |
-| `create_meeting` | yes | yes | Create a meeting and send invitations (macOS: `send=false` saves without sending) |
+| `create_event` | yes | yes | Create a personal calendar appointment; on macOS also recurring (daily, weekly on chosen days, weekdays, monthly, yearly) |
+| `create_meeting` | yes | yes | Create a meeting and send invitations (macOS: `send=false` saves without sending; recurring too) |
 | `update_event` | yes | yes | Modify an existing event's subject, time, location, reminder, etc. |
 | `delete_event` | yes | yes | Delete an appointment or cancel a meeting |
 | `respond_to_meeting` | yes | yes | Accept, decline, or tentatively accept a meeting invite |
 | `search_events` | yes | yes | Search calendar events by keyword within a date range |
 | `get_free_busy` | — | yes | Free/busy slots for one or more people via Exchange |
 
-### Tasks
+### Tasks and Reminders
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
 | `list_tasks` | yes | yes | List pending or completed tasks, sorted by due date |
 | `get_task` | yes | yes | Read full task details including body and completion status |
-| `create_task` | yes | yes | Create a new task with subject, due date, importance |
+| `create_task` | yes | yes | Create a new task with subject, due date, importance; on macOS also start date and reminder |
+| `update_task` | — | yes | Change a task's title, notes, dates, reminder or importance |
 | `complete_task` | yes | yes | Mark a task as complete |
 | `delete_task` | yes | yes | Remove a task |
+| `list_reminders` | — | yes | Upcoming reminders of events (recurring included), tasks and flagged emails, soonest first |
+| `set_reminder` | — | yes | Set or clear the reminder of a task, event or email |
 
 ### Attachments
 
@@ -188,7 +210,10 @@ names, and `Parent/Child` paths as `list_folders` reports them.
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
 | `search_contacts` | — | yes | Search saved contacts by name, company or email address |
+| `get_contact` | — | yes | Every saved field of a contact: phones, emails, addresses, web pages, notes |
+| `create_contact` / `update_contact` | — | yes | Save a new contact, or change one (birthdays cannot be set: Outlook for Mac stores dates set by AppleScript wrongly) |
 | `list_notes` / `get_note` / `create_note` | — | yes | Outlook notes |
+| `update_note` / `delete_note` | — | yes | Change a note's title or text, append to it, or delete it |
 | `sync_mail` | — | yes | Ask Outlook to send and receive now |
 
 ### Accounts, Out of Office and Directory
@@ -209,7 +234,7 @@ Outlook for Mac's AppleScript dictionary has no mail rules, so these exist only 
 | `list_rules` | yes | — | List all mail rules with enabled/disabled status |
 | `toggle_rule` | yes | — | Enable or disable a mail rule by name |
 
-**Total: 30 tools on Windows, 51 tools on macOS.**
+**Total: 30 tools on Windows, 64 tools on macOS.**
 
 On macOS all dates and times are returned as local ISO 8601
 (`2026-12-16T07:45:00`), and every `entry_id` must be a plain number:
@@ -258,7 +283,7 @@ Each tool constructs a single AppleScript that fetches all needed data in one `o
 - Search uses AppleScript's `whose` clause (e.g. `messages whose subject contains "query"`) instead of DASL filters, in folders up to 20 000 messages.
 - User input is escaped for safe embedding in AppleScript strings to prevent script injection.
 
-**Large folders.** A `whose` filter makes Outlook load every message of the folder: about 20 a second, all kept in memory. On an Inbox of 103 000 messages, it ran for over ten minutes and grew Outlook past 40 GB. Above 20 000 messages, filters and searches (`unread_only`, dates, `sender`, `search_emails`, `read_email`'s `subject_search`, `list_flagged`) therefore query Outlook's own database instead. That is `Outlook.sqlite` in the Outlook profile, opened read-only. It answers for the whole folder in under a second, and AppleScript then fetches only the matching messages. There, subjects are matched without their `RE:`/`SV:` prefix, and `search_body` matches only the start of the body (Outlook's preview). The first time, macOS may ask to allow access to data from other apps.
+**Large folders.** A `whose` filter makes Outlook load every message of the folder: about 20 a second, all kept in memory. On an Inbox of 103 000 messages, it ran for over ten minutes and grew Outlook past 40 GB. Above 20 000 messages, filters and searches (`unread_only`, dates, `sender`, `search_emails`, `read_email`'s `subject_search`, `list_flagged`) therefore query Outlook's own database instead, as do, in any folder, the filters AppleScript cannot express (`has_attachments`, `category`, `mentions_me`) and `search_all_folders`, `get_thread`, `mailbox_stats` and the email part of `list_reminders`. That is `Outlook.sqlite` in the Outlook profile, opened read-only. It answers for the whole folder in under a second, and AppleScript then fetches only the matching messages. There, subjects are matched without their `RE:`/`SV:` prefix, and `search_body` matches only the start of the body (Outlook's preview). The first time, macOS may ask to allow access to data from other apps.
 
 Each Outlook profile has its own database. The server uses one only after Outlook confirms an anchor message from it: the folder's newest message must have the same ID, folder and received time. So the database of a profile Outlook is not running is never trusted, even with a matching message count. The database schema is Outlook's own and can change. If no database can be confirmed or read, the server falls back to AppleScript and refuses filters on such folders rather than hang Outlook. Settings:
 
@@ -267,6 +292,7 @@ Each Outlook profile has its own database. The server uses one only after Outloo
 | `OUTLOOK_MCP_FILTER_FOLDER_LIMIT` | `20000` | Folders above this many messages are filtered through the database |
 | `OUTLOOK_MCP_DB` | every profile's database, checked against Outlook | Path to one `Outlook.sqlite` to use, or `off` to never use the database |
 | `OUTLOOK_MCP_SCRIPT_TIMEOUT` | `120` | Seconds before an AppleScript call is given up |
+| `OUTLOOK_MCP_MAX_ATTACHMENT_MB` | `25` | Largest file that may be attached |
 
 ## Install from Source
 
@@ -364,7 +390,7 @@ outlook-desktop-mcp/
   src/outlook_desktop_mcp/
     entrypoint.py            # Platform detection → routes to correct server
     server.py                # Windows MCP server (30 tools, COM automation)
-    server_mac.py            # macOS MCP server (51 tools, AppleScript)
+    server_mac.py            # macOS MCP server (64 tools, AppleScript)
     com_bridge.py            # Async-to-COM threading bridge (Windows)
     applescript_bridge.py    # Async osascript execution (macOS)
     tools/
