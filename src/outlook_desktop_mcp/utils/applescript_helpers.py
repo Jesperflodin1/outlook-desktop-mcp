@@ -19,7 +19,9 @@ def validate_id(value, what: str = "entry_id") -> int:
     including `do shell script`, so every ID must be checked here first.
     """
     text = str(value).strip()
-    if not _ID_RE.fullmatch(text):
+    # AppleScript integers stop at 2^29 - 1; a larger number becomes a real
+    # and can never name an Outlook item.
+    if not _ID_RE.fullmatch(text) or int(text) > 536870911:
         raise ValueError(
             f"Invalid {what} {value!r}: macOS Outlook IDs are plain numbers. "
             "Use the entry_id returned by a list or search tool."
