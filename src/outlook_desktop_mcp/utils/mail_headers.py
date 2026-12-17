@@ -11,10 +11,14 @@ as verified when the user's own mail system wrote it:
   so reading from the top, the user's servers' headers end with the first
   Received line where a server of the receiving organisation took the mail
   from a host that is not demonstrably its own. A hop is its own only when
-  the address the receiving server recorded for the sender (not the
-  sender's self-chosen HELO name) is private, loopback, or in the
-  provider's own network. Everything below the entry hop, or below a
-  Received line by an unknown host, came from outside; or
+  the address the receiving server recorded for the sender (never the
+  sender's self-chosen HELO name) is, for Microsoft, Google or Apple,
+  private, loopback or in the provider's own network; for any other
+  organisation, private or loopback with a recorded reverse-DNS name of
+  its own (a NAT or proxy can make outside mail arrive from a private
+  address). An ambiguous Received line counts as the entry hop.
+  Everything below the entry hop, or below a Received line by an unknown
+  host, came from outside; or
 - its authserv-id is exactly one a known provider uses for the user's
   account (Google, iCloud): RFC 8601 has receivers delete incoming
   Authentication-Results carrying their own authserv-id, and these
@@ -102,29 +106,56 @@ def _by_host(received: str) -> str:
     return m.group(1) if m else ""
 
 
-def _recorded_ip(received: str):
-    """The sender address the receiving server recorded: the comment after
-    the `from` name, as "(1.2.3.4)", "(host [1.2.3.4])" or "(::1)"."""
-    m = re.match(r"\s*from\s+\S+\s*\(([^)]*)\)", received, re.I)
-    if not m:
-        return None
-    inner = m.group(1).strip()
-    bracket = re.search(r"\[([0-9a-fA-F:.]+)\]", inner)
-    candidate = bracket.group(1) if bracket else inner.split()[0] if inner else ""
+_HELO = re.compile(r"\b(?:helo|ehlo)\b", re.I)
+_SOURCE = re.compile(r"(?:(\S+)\s+)?\[([0-9a-fA-F:.]+)\]")
+
+
+def _ip(text: str):
     try:
-        return ipaddress.ip_address(candidate)
+        return ipaddress.ip_address(text.strip("[]"))
     except ValueError:
         return None
 
 
+def recorded_source(received: str) -> tuple[str, object]:
+    """(reverse-DNS name or "", address) the receiving server recorded for
+    the sender, or ("", None) when that cannot be read unambiguously.
+
+    Only strict forms count: a comment that is exactly an address
+    ("(1.2.3.4)", Exchange's "(::1)"), or "(name [1.2.3.4])". A comment
+    with HELO/EHLO holds the sender's own words: Exim's "([1.2.3.4]
+    helo=x)" counts only for the part before helo=, qmail's "(HELO x)" is
+    skipped, and with Exim's "from [1.2.3.4] (helo=x)" the literal counts.
+    """
+    m = re.match(r"\s*from\s+(\S+)((?:\s*\([^()]*\))*)", received, re.I)
+    if not m:
+        return "", None
+    token, comments = m.group(1), re.findall(r"\(([^()]*)\)", m.group(2))
+    for i, comment in enumerate(c.strip() for c in comments):
+        if _HELO.search(comment):
+            before = _HELO.split(comment, 1)[0].strip()
+            if before and (found := _SOURCE.fullmatch(before)) and (ip := _ip(found.group(2))):
+                return found.group(1) or "", ip
+            if i == 0 and token.startswith("[") and (ip := _ip(token)):
+                return "", ip
+            continue
+        if ip := _ip(comment):
+            return "", ip
+        if (found := _SOURCE.fullmatch(comment)) and (ip := _ip(found.group(2))):
+            return found.group(1) or "", ip
+        return "", None  # some other comment: ambiguous
+    return "", None
+
+
 def _internal_hop(received: str, org: str) -> bool:
-    """Whether the server recorded a sender inside the organisation."""
-    ip = _recorded_ip(received)
+    """Whether the receiving server recorded a sender inside `org`."""
+    rdns, ip = recorded_source(received)
     if ip is None:
         return False
-    if ip.is_private or ip.is_loopback or ip.is_link_local:
-        return True
-    return any(ip in net for net in _NETWORKS.get(org, ()))
+    if org in _NETWORKS:
+        return (ip.is_private or ip.is_loopback or ip.is_link_local
+                or any(ip in net for net in _NETWORKS[org]))
+    return (ip.is_private or ip.is_loopback) and bool(rdns) and _org(rdns) == org
 
 
 def _strip_comments(text: str) -> str:

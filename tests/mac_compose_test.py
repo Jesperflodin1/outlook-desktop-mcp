@@ -254,7 +254,8 @@ def test_a_helo_name_cannot_make_a_hop_internal():
                "From: Bank <info@bank.se>\n")
     assert not mail_headers.analyse(spoofed)["authentication"]["verified"]
     assert mail_headers._internal_hop("from a (::1) by b", "microsoft")
-    assert mail_headers._internal_hop("from a (host [10.1.2.3]) by b", "x.se")
+    assert mail_headers._internal_hop("from a (relay.x.se [10.1.2.3]) by b", "x.se")
+    assert not mail_headers._internal_hop("from a (host [10.1.2.3]) by b", "x.se")  # rDNS not its own
     assert mail_headers._internal_hop("from a (2603:10a6:20b::5) by b", "microsoft")
     assert not mail_headers._internal_hop("from a (2603:10a6:20b::5) by b", "google")
     assert not mail_headers._internal_hop("from a by b", "microsoft")  # nothing recorded
@@ -295,10 +296,50 @@ def test_send_draft_dialog_cannot_be_faked_by_the_subject(fake):
     script = bridge.scripts[0]
     assert script.startswith("on oneLine(t)")
     assert "my shortMiddle(msubject, 120)" in script and "my shortMiddle(name of a, 80)" in script
-    # An address is shown whole, and only if cleaning changed nothing.
-    assert "if cleanAddr is addr and (length of addr) ≤ 254 then" in script
     assert "character id 8238" in script  # right-to-left override is removed
     # Recipients and attachments come first; an unreadable one sends nothing.
     assert script.index('"To:"') < script.index('"Subject: "')
     assert "if shown is not rcptCount or rcptCount is 0 then return \"NOT_CONFIRMED\"" in script
     assert "if shown is not attCount then return \"NOT_CONFIRMED\"" in script
+
+
+@pytest.mark.parametrize("received,expected", [
+    ("from a (::1) by b", ("", "::1")),
+    ("from x (unknown [17.111.110.43]) by y", ("unknown", "17.111.110.43")),
+    ("from mail.x.se (mail.x.se [1.2.3.4]) by y", ("mail.x.se", "1.2.3.4")),
+    # Exim: the part before helo= is the server's; helo= is the sender's.
+    ("from mail.evil ([5.6.7.8] helo=[10.0.0.1]) by y", ("", "5.6.7.8")),
+    ("from [5.6.7.8] (helo=[10.0.0.1]) by y", ("", "5.6.7.8")),
+    # qmail: the (HELO ...) comment is skipped.
+    ("from unknown (HELO [10.0.0.1]) (5.6.7.8) by y", ("", "5.6.7.8")),
+    ("from x (weird comment 10.0.0.1) by y", ("", None)),  # ambiguous
+    ("from x by y", ("", None)),
+])
+def test_recorded_source(received, expected):
+    rdns, ip = mail_headers.recorded_source(received)
+    assert (rdns, None if ip is None else str(ip)) == expected
+
+
+def test_a_private_helo_address_never_makes_a_hop_internal():
+    forged = ("Received: from evil (HELO [10.0.0.1]) (5.6.7.8) by mx.corp.se\n"
+              "Received: from evil by evil\n"
+              "Authentication-Results: spf=pass\nFrom: a@b.se\n")
+    assert not mail_headers.analyse(forged)["authentication"]["verified"]
+
+
+def test_private_address_alone_is_no_proof_outside_known_providers():
+    # Behind a NAT or proxy, outside mail can arrive from a private address.
+    natted = ("Received: from evil.example (unknown [172.17.0.1]) by mail.corp.se\n"
+              "Authentication-Results: spf=pass\nFrom: a@b.se\n")
+    assert not mail_headers._internal_hop(natted.splitlines()[0][10:], "corp.se")
+    own = "from relay.corp.se (relay.corp.se [10.1.2.3]) by mail.corp.se"
+    assert mail_headers._internal_hop(own, "corp.se")
+    assert mail_headers._internal_hop("from a (10.1.2.3) by b", "microsoft")
+
+
+def test_dialog_accepts_only_printable_ascii_addresses(fake):
+    bridge = fake("NOT_CONFIRMED")
+    run(server_mac.send_draft("9"))
+    script = bridge.scripts[0]
+    assert "on printableAscii(t)" in script and "if c < 33 or c > 126 then return false" in script
+    assert "if (length of addr) ≤ 254 and my printableAscii(addr) then" in script

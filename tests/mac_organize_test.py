@@ -284,5 +284,7 @@ def test_instructions_name_the_organize_tools():
     # CLAUDE.md: a new capability category must be named in `instructions`.
     text = server_mac.mcp.instructions
     for word in ("Categories, flags and importance", "bulk_update_emails", "mark as junk",
-                 "create, rename and delete mail", "Contacts and notes", "sync"):
+                 "create, rename and delete mail", "- Contacts:", "- Notes:", "sync",
+                 "search_all_folders", "get_thread", "mailbox_stats", "Tasks and reminders",
+                 "recurring ones", "with attachments", "open in Outlook", "headers"):
         assert word in text
