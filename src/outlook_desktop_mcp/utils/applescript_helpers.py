@@ -224,17 +224,24 @@ ARCHIVE_ALIASES = {"archive", "archives", "arkiv", "arkivet", "archiv", "arkisto
 ARCHIVE_NAMES = ["Archive", "Arkiv", "Archiv", "Arkisto"]
 
 
-def account_lines(var: str, account: str) -> str:
+def account_lines(var: str, account: str, *, unique: bool = False) -> str:
     """AppleScript lines that set `var` to the mail account (Exchange, IMAP
-    or POP) whose email address or name is `account`, ignoring case."""
+    or POP) whose email address or name is `account`, ignoring case.
+    For writes, require a unique match instead of taking the first one.
+    """
     safe = escape(account.strip())
+    match = f"            set {var} to acctCand\n"
+    if unique:
+        match = (f'            if {var} is not missing value then error "Ambiguous account. Use a unique email address from list_accounts."\n'
+                 + match)
+    else:
+        match += "            exit repeat\n"
     return (
         f"set {var} to missing value\n"
         f"    repeat with acctItem in (exchange accounts & imap accounts & pop accounts)\n"
         f"        set acctCand to contents of acctItem\n"
         f'        if (email address of acctCand) is "{safe}" or (name of acctCand) is "{safe}" then\n'
-        f"            set {var} to acctCand\n"
-        f"            exit repeat\n"
+        f"{match}"
         f"        end if\n"
         f"    end repeat\n"
         f'    if {var} is missing value then error "Account not found: {safe}. '

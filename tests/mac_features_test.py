@@ -321,3 +321,14 @@ def test_list_emails_newest_first_and_unescaped(fake):
     assert [r["entry_id"] for r in result] == ["99700", "99800", "99733"]
     assert result[2]["subject"] == "Följer upp"
     assert result[1]["subject"] == "(no subject)"
+
+
+def test_new_reply_draft_without_received_date_survives_count_limit(fake):
+    # Outlook's native reply drafts have a modification date but no received date.
+    older = msg("47", "Earlier draft")
+    reply = DELIM.join(["48", "SV: Kurs", "", "", "", "true", "0", "2026-12-11T11:00:00"])
+    fake(RECORD_DELIM.join([older, reply]) + RECORD_DELIM)
+    result = json.loads(run(server_mac.list_emails(folder="utkast", account="Work", count=1)))
+    assert [row["entry_id"] for row in result] == ["48"]
+    assert result[0]["received_time"] == ""
+    assert result[0]["modified_time"] == "2026-12-11T11:00:00"

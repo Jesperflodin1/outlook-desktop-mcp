@@ -23,6 +23,7 @@ from outlook_desktop_mcp.utils.applescript_helpers import (
     ARCHIVE_ALIASES,
     FOLDER_MAP,
     ISO,
+    account_lines,
     calendar_lines,
     date_component_lines,
     escape,
@@ -103,7 +104,9 @@ mcp = FastMCP(
         "database, which covers the whole mailbox in about a second. There, "
         "subjects are matched without their RE:/SV: prefix, and search_body "
         "matches only the start of the body (Outlook's preview).\n\n"
-        "Prefer save_draft, or send=false on reply_email and forward_email, "
+        "For replies, prefer save_reply_draft with the original message's "
+        "account from list_accounts. It cannot send. For new messages use "
+        "save_draft, and for forwards use forward_email with send=false "
         "when the user has not explicitly asked for the message to be sent: "
         "the user can then review it in Outlook's Drafts folder, or you can "
         "show it with open_in_outlook. An email with attachments is always "
@@ -640,6 +643,19 @@ end tell'''
 # TOOL 2: list_emails
 # =====================================================================
 
+# Unsent replies can have no received date. Supply a separate sort key
+# without presenting the time the draft was edited as an arrival time.
+_MESSAGE_TIMES = f'''        set mtime to ""
+        set editedTime to ""
+        try
+            set receivedDate to time received of m
+            if receivedDate is missing value then
+                set editedTime to (modification date of m) {ISO}
+            else
+                set mtime to receivedDate {ISO}
+            end if
+        end try'''
+
 # Per-message detail lines: `mid` holds a message ID, appends one record.
 _MESSAGE_DETAIL = f'''        set m to message id mid
         set msubject to ""
@@ -653,10 +669,7 @@ _MESSAGE_DETAIL = f'''        set m to message id mid
             set msender to address of msenderRec
             set msenderName to name of msenderRec
         end try
-        set mtime to ""
-        try
-            set mtime to (time received of m) {ISO}
-        end try
+{_MESSAGE_TIMES}
         set misread to false
         try
             set misread to is read of m
@@ -665,9 +678,9 @@ _MESSAGE_DETAIL = f'''        set m to message id mid
         try
             set mattcount to count of attachments of m
         end try
-        set output to output & (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{RECORD_DELIM}"'''
+        set output to output & (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{DELIM}" & editedTime & "{RECORD_DELIM}"'''
 
-# Folders up to this size are sorted by received time exactly; larger ones
+# Folders up to this size use received time (last edit for unsent replies); larger ones
 # take the newest end by ID (Inbox and archive keep arrival order).
 SMALL_FOLDER = 3000
 
@@ -750,18 +763,22 @@ end tell'''
         -- not chronological everywhere (Drafts is not, by date or by ID).
         set allIds to id of messages of folderRef
         set allTimes to time received of messages of folderRef
+        if allTimes contains missing value then
+            set editTimes to modification date of messages of folderRef
+            repeat with k from 1 to msgCount
+                if item k of allTimes is missing value then set item k of allTimes to item k of editTimes
+            end repeat
+        end if
         set usedIdx to {{}}
         repeat maxCount times
             set bestK to 0
             set bestT to missing value
             repeat with k from 1 to msgCount
                 set t to item k of allTimes
-                if t is not missing value then
-                    if bestK is 0 or t > bestT then
-                        if usedIdx does not contain k then
-                            set bestK to k
-                            set bestT to t
-                        end if
+                if bestK is 0 or (t is not missing value and (bestT is missing value or t > bestT)) then
+                    if usedIdx does not contain k then
+                        set bestK to k
+                        set bestT to t
                     end if
                 end if
             end repeat
@@ -785,6 +802,7 @@ end tell'''
     set idList to id of {msg_spec}
     set subjectList to subject of {msg_spec}
     set timeList to time received of {msg_spec}
+    if timeList contains missing value then set editTimes to modification date of {msg_spec}
     set readList to is read of {msg_spec}
     set senderList to {{}}
     try
@@ -807,8 +825,13 @@ end tell'''
             set msenderName to name of msenderRec
         end try
         set mtime to ""
+        set editedTime to ""
         try
-            set mtime to (item i of timeList) {ISO}
+            if item i of timeList is missing value then
+                set editedTime to (item i of editTimes) {ISO}
+            else
+                set mtime to (item i of timeList) {ISO}
+            end if
         end try
         set misread to false
         try
@@ -818,7 +841,7 @@ end tell'''
         try
             set mattcount to count of (item i of attLists)
         end try
-        set output to output & ((item i of idList) as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{RECORD_DELIM}"
+        set output to output & ((item i of idList) as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{DELIM}" & editedTime & "{RECORD_DELIM}"
     end repeat
     return output
 end tell'''
@@ -842,16 +865,13 @@ end tell'''
             set msender to address of msenderRec
             set msenderName to name of msenderRec
         end try
-        set mtime to ""
-        try
-            set mtime to (time received of m) {ISO}
-        end try
+{_MESSAGE_TIMES}
         set misread to is read of m
         set mattcount to 0
         try
             set mattcount to count of attachments of m
         end try
-        set output to output & (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{RECORD_DELIM}"
+        set output to output & (mid as text) & "{DELIM}" & msubject & "{DELIM}" & msender & "{DELIM}" & msenderName & "{DELIM}" & mtime & "{DELIM}" & (misread as text) & "{DELIM}" & (mattcount as text) & "{DELIM}" & editedTime & "{RECORD_DELIM}"
     end repeat
     return output
 end tell'''
@@ -880,8 +900,9 @@ def _parse_message_records(raw: str) -> list[dict]:
             "has_attachments": att_count > 0,
             "attachment_count": att_count,
         })
-    # Newest first: by received time, then by ID (IDs grow with arrival).
-    results.sort(key=lambda r: (r["received_time"],
+        if len(parts) > 7 and _clean(parts[7]):
+            results[-1]["modified_time"] = _clean(parts[7])
+    results.sort(key=lambda r: (r["received_time"] or r.get("modified_time", ""),
                                 int(r["entry_id"]) if r["entry_id"].isdigit() else 0),
                  reverse=True)
     return results
@@ -1036,7 +1057,9 @@ async def list_emails(
 
     Returns a JSON array of email summaries, newest first. Each summary
     includes entry_id, subject, sender, sender_name, received_time (local
-    ISO 8601), unread status, and attachment info.
+    ISO 8601), unread status, and attachment info. For drafts without a
+    received date, received_time stays empty and modified_time gives the
+    last edit time when available.
 
     Use the entry_id from results to read full content with read_email,
     or to perform actions like mark_as_read, move_email, or reply_email.
@@ -1394,6 +1417,90 @@ def _finish_lines(var: str, send: bool) -> str:
 '''
 
 
+def _account_reply_draft_script(eid: int, body: str, account: str, reply_all: bool,
+                                files: list[str]) -> str:
+    """Keep the original thread, the outgoing account and its Drafts together.
+
+    Outlook's move returns no object and can change the ID. Only accept one
+    newly appearing draft, never an older draft with the same subject.
+    """
+    prelude, attach = _attachment_lines("replyMsg", files)
+    all_flag = "true" if reply_all else "false"
+    return f'''{prelude}tell application "Microsoft Outlook"
+    {account_lines("draftOwner", account, unique=True)}
+    set ownerId to id of draftOwner
+    set ownerAddress to email address of draftOwner
+    if ownerAddress is missing value or ownerAddress is "" then set ownerAddress to name of draftOwner
+    set m to message id {eid}
+    if (id of (account of m)) is not ownerId then error "The original message belongs to a different account."
+    set draftBox to drafts of draftOwner
+    if draftBox is missing value then error "The selected account has no Drafts folder."
+    if (id of (account of draftBox)) is not ownerId then error "Drafts belongs to a different account."
+    set msubject to subject of m
+    set replyMsg to reply to m opening window false reply to all {all_flag}
+    set account of replyMsg to draftOwner
+{_prepend_body_lines("replyMsg", body)}{attach}    set draftSubject to subject of replyMsg
+    set previousIds to id of (every message of draftBox whose subject is draftSubject)
+    move replyMsg to draftBox
+    set candidateIds to id of (every message of draftBox whose subject is draftSubject)
+    set resultId to missing value
+    repeat with candidateId in candidateIds
+        if previousIds does not contain (contents of candidateId) then
+            if resultId is not missing value then error "Multiple new drafts match. Check Drafts before retrying."
+            set resultId to contents of candidateId
+        end if
+    end repeat
+    if resultId is missing value then error "Could not verify the new draft. Check Drafts before retrying."
+    set savedMsg to message id resultId
+    if (id of (folder of savedMsg)) is not (id of draftBox) or (id of (account of savedMsg)) is not ownerId then error "Could not verify the saved draft account. Check Drafts before retrying."
+    return msubject & "{DELIM}" & (resultId as text) & "{DELIM}" & ownerAddress
+end tell'''
+
+
+@mcp.tool()
+async def save_reply_draft(
+    entry_id: str,
+    body: str,
+    account: str,
+    reply_all: bool = False,
+    attachments: list[str] | None = None,
+) -> str:
+    """Save a threaded reply in the selected Outlook account's Drafts. Never sends.
+
+    Args:
+        entry_id: ID of the original message in that account.
+        body: Reply text above the original quoted message.
+        account: Email address or unique name from list_accounts. Must
+            match the original message. No fallback to the default account.
+        reply_all: Include the original To and CC recipients if true.
+        attachments: Optional absolute file paths, subject to save_draft limits.
+
+    Returns:
+        JSON with status draft_saved, account and the verified draft entry_id.
+        On an uncertain result, check the account's Drafts before retrying.
+    """
+    if not account.strip():
+        return _error("Choose an account by email address or name from list_accounts.")
+    try:
+        eid = validate_id(entry_id)
+        files = _attachment_files(attachments)
+    except ValueError as e:
+        return _error(str(e))
+    try:
+        raw = await bridge.run(_account_reply_draft_script(eid, body, account, reply_all, files))
+        subject, draft_id, owner = raw.rsplit(DELIM, 2)
+        if not _clean(owner) or not validate_id(draft_id):
+            raise ValueError("Missing draft ID or account")
+    except Exception as e:
+        return _error(f"Cannot confirm reply draft: {e}. Check the selected account's Drafts before retrying.")
+    result = {"status": "draft_saved", "entry_id": draft_id.strip(), "account": _clean(owner),
+              "in_reply_to": subject, "reply_all": reply_all}
+    if files:
+        result["attachments"] = [Path(f).name for f in files]
+        result["note"] = _ATTACHMENT_NOTE
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
 @mcp.tool()
 async def reply_email(
     entry_id: str,
@@ -1401,6 +1508,7 @@ async def reply_email(
     reply_all: bool = False,
     send: bool = True,
     attachments: list[str] | None = None,
+    account: str | None = None,
 ) -> str:
     """Reply to an email in Outlook.
 
@@ -1419,10 +1527,17 @@ async def reply_email(
             files and folders (such as ~/.ssh or ~/Library) and files over
             25 MB are refused. With attachments the reply is saved as a
             draft, not sent: the user sends it from Outlook.
+        account: Only with send=false. Email or unique name of the original
+            message's account. Saves to that account's Drafts, like
+            save_reply_draft. Omit for the previous default behavior.
 
     Returns:
         Confirmation (and the draft's entry_id when send=false), or an error.
     """
+    if account is not None:
+        if send:
+            return _error("account requires send=false. Use save_reply_draft for an account-specific draft.")
+        return await save_reply_draft(entry_id, body, account, reply_all, attachments)
     try:
         eid = validate_id(entry_id)
     except ValueError as e:

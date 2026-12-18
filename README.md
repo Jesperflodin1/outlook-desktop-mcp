@@ -39,7 +39,7 @@ When the server starts, it checks which operating system it is running on and ta
               │  server.py     │    │  server_mac.py   │
               │  COM Bridge    │    │  AppleScript     │
               │  (30 tools)    │    │  Bridge          │
-              │                │    │  (64 tools)      │
+              │                │    │  (65 tools)      │
               └───────┬────────┘    └────────┬─────────┘
                       |                      |
               OUTLOOK.EXE via         Microsoft Outlook
@@ -119,7 +119,8 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 | `list_emails` | yes | yes | List recent emails from any folder; on macOS also filter by date range, sender, attachments, category or @-mention, in any account |
 | `read_email` | yes | yes | Read full email content by entry ID or subject search |
 | `search_emails` | yes | yes | Search subjects (Windows: and bodies); on macOS optionally bodies, date range, sender, attachments, category or @-mention |
-| `reply_email` | yes | yes | Reply or reply-all, preserving the thread; on macOS `send=false` saves a draft, and attachments can be added |
+| `save_reply_draft` | — | yes | Save a threaded reply or reply-all in the selected account's Drafts. Cannot send. |
+| `reply_email` | yes | yes | Reply or reply-all, preserving the thread. On macOS `send=false` saves a draft with optional `account` and attachments. |
 | `forward_email` | — | yes | Forward with attachments, and more can be added; `send=false` saves a draft |
 | `get_email_links` | — | yes | Link targets (Safe Links unwrapped) with surrounding text, and the List-Unsubscribe headers; opens nothing |
 | `get_email_headers` | — | yes | Sender authentication (SPF, DKIM, DMARC, verified against the receiving server), route, spam score and phishing warnings |
@@ -234,7 +235,7 @@ Outlook for Mac's AppleScript dictionary has no mail rules, so these exist only 
 | `list_rules` | yes | — | List all mail rules with enabled/disabled status |
 | `toggle_rule` | yes | — | Enable or disable a mail rule by name |
 
-**Total: 30 tools on Windows, 64 tools on macOS.**
+**Total: 30 tools on Windows, 65 tools on macOS.**
 
 On macOS all dates and times are returned as local ISO 8601
 (`2026-12-16T07:45:00`), and every `entry_id` must be a plain number:
@@ -244,6 +245,33 @@ With several accounts, `inbox` and the other built-in folder names mean the
 default account's folders. On macOS, pass `account` (an email address or
 account name from `list_accounts`) to `list_emails`, `search_emails`,
 `read_email`, `list_flagged` or `list_folders` to read another account.
+
+### Reply drafts for a specific account (macOS)
+
+Use `list_accounts` to select an email address or unique account name.
+Read the original message in that account, then pass its ID to
+`save_reply_draft`. For example, with a message from the work inbox:
+
+```json
+{"entry_id": "12345", "account": "work@example.org", "body": "Thanks for the update."}
+```
+
+The tool checks that the account owns the original message, sets the reply's
+account and saves it in that account's Drafts. A successful response includes
+`status: "draft_saved"`, the resolved `account` and the saved draft's
+`entry_id`. If Outlook cannot confirm the save, check that account's Drafts
+before retrying. It never falls back to another mailbox.
+
+Use `list_emails` with the same `account` and `folder="drafts"` to find
+saved replies. Unsent replies can lack a received date. In that case
+`received_time` stays empty and the list uses `modified_time` when available.
+Omit received-date filters when looking for such drafts.
+
+For a bot that should only prepare replies, grant `save_reply_draft` instead
+of `reply_email`. Existing clients may also use `reply_email` with
+`send=false` and `account`. Supplying `account` with `send=true` (the default)
+returns an error before contacting Outlook. Calls without `account` keep
+their previous behavior.
 
 ## Architecture Details
 
@@ -390,7 +418,7 @@ outlook-desktop-mcp/
   src/outlook_desktop_mcp/
     entrypoint.py            # Platform detection → routes to correct server
     server.py                # Windows MCP server (30 tools, COM automation)
-    server_mac.py            # macOS MCP server (64 tools, AppleScript)
+    server_mac.py            # macOS MCP server (65 tools, AppleScript)
     com_bridge.py            # Async-to-COM threading bridge (Windows)
     applescript_bridge.py    # Async osascript execution (macOS)
     tools/
