@@ -124,6 +124,49 @@ def test_refused_attachment_runs_nothing(files, fake):
     assert bridge.scripts == []
 
 
+@pytest.mark.parametrize("account", ["work@example.org", 'Mottagning "Öst"'])
+def test_save_reply_draft_reports_the_verified_account_and_moved_id(fake, account):
+    bridge = fake(DELIM.join(["Planering", "724", "work@example.org"]))
+    result = json.loads(run(server_mac.save_reply_draft("41", "Hej!", account=account)))
+    assert result == {"status": "draft_saved", "entry_id": "724", "account": "work@example.org",
+                      "in_reply_to": "Planering", "reply_all": False}
+    assert len(bridge.scripts) == 1
+
+
+def test_account_reply_preserves_reply_all_and_attachments(files, fake):
+    fake(DELIM.join(["Planering", "725", "work@example.org"]))
+    result = json.loads(run(server_mac.reply_email(
+        "41", "Se bilaga", account="Work", send=False, reply_all=True,
+        attachments=[str(files / "rapport.pdf")])))
+    assert result["status"] == "draft_saved" and result["account"] == "work@example.org"
+    assert result["entry_id"] == "725" and result["reply_all"]
+    assert result["attachments"] == ["rapport.pdf"]
+
+
+def test_account_selection_never_sends_or_silently_uses_default(fake):
+    bridge = fake()
+    assert "error" in json.loads(run(server_mac.reply_email("41", "Hej", account="Work")))
+    assert "error" in json.loads(run(server_mac.save_reply_draft("41", "Hej", account="  ")))
+    assert "error" in json.loads(run(server_mac.reply_email("41", "Hej", send=False, account="")))
+    assert bridge.scripts == []
+
+
+@pytest.mark.parametrize("response", ["", DELIM.join(["S", "0", "Work"]), DELIM.join(["S", "33", ""])])
+def test_account_draft_requires_confirmation_without_retry(fake, response):
+    bridge = fake(response)
+    result = json.loads(run(server_mac.save_reply_draft("41", "Hej", account="Work")))
+    assert "error" in result and "entry_id" not in result
+    assert len(bridge.scripts) == 1
+
+
+def test_draft_only_mcp_tool_has_no_send_option():
+    tools = {tool.name: tool.inputSchema for tool in run(server_mac.mcp.list_tools())}
+    assert "account" in tools["save_reply_draft"]["required"]
+    assert "send" not in tools["save_reply_draft"]["properties"]
+    assert "account" in tools["reply_email"]["properties"]
+    assert "account" not in tools["reply_email"]["required"]
+
+
 # --- open_in_outlook ---------------------------------------------------------------------
 
 @pytest.mark.parametrize("item_type,ref", [("email", "message id 5"), ("event", "calendar event id 5"),
